@@ -224,10 +224,13 @@ export default function AdminDashboard() {
       // Fetch reports
       const { data: reportsData } = await supabase
         .from('reported_messages')
-        .select('*, reporter:profiles!reported_messages_reported_by_fkey(full_name)')
+        .select('*')
         .eq('resolved', false)
         .order('created_at', { ascending: false })
-      setReports(reportsData || [])
+      // The reporter's name used to be joined in the query through a database link that does not exist,
+      // so the whole request failed and reported messages NEVER appeared here. Names now come from the user list.
+      const nameOf = Object.fromEntries(usersData.map(u => [u.id, u.full_name]))
+      setReports((reportsData || []).map(r => ({ ...r, reporter: { full_name: nameOf[r.reported_by] } })))
 
       // Fetch feedback
       const { data: fbData } = await supabase
@@ -958,7 +961,7 @@ export default function AdminDashboard() {
                     if (r.ride_date === todayIST) byCity[c].today++
                     byCity[c].owners.add(r.driver_id)
                   })
-                  const order = ['Hyderabad', 'Bengaluru', 'Pune', 'Mumbai', 'Delhi NCR', 'Chennai']
+                  const order = CITY_NAMES   // the app's own city names (it stores 'Bangalore', not 'Bengaluru')
                   const cities = [...new Set([...order, ...Object.keys(byCity)])].filter(c => byCity[c] || order.includes(c))
                   const max = Math.max(1, ...cities.map(c => byCity[c]?.rides || 0))
                   return (
