@@ -12,6 +12,7 @@ const ROLE_META = {
   rider:  { short: '🙋 Rider',      long: '🙋 Co-rider',         color: '#60a5fa' },
   both:   { short: '🚗🙋 Both',     long: '🚗🙋 Owner & rider',  color: '#4ade80' },
 }
+const fmtIST = (ts) => (ts ? new Date(ts).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '—')
 const fmtHHMM = (t) => { const [h, m] = String(t || '').split(':'); return h ? `${((+h % 12) || 12)}:${m} ${+h >= 12 ? 'PM' : 'AM'}` : '—' }
 
 // ── India time + money helpers (the whole dashboard speaks IST and paise) ──
@@ -43,6 +44,23 @@ const BOOKING_BADGE = {
 const bookingBadge = (s) => BOOKING_BADGE[s] || { bg: '#262626', color: '#9ca3af' }
 
 // Real-revenue bars (wallet recharges in yellow, Pro in purple). `days` = [{date,label,recharge,pro}] in rupees.
+// One-line summary of the health check for the Overview card and the Apps tile.
+function healthSummary(health) {
+  const grey = { color: '#9ca3af', bg: '#1a1a1a', border: '#222', problems: [] }
+  if (!health) return { ...grey, short: 'Checking…', line: 'Checking…' }
+  if (health.error) return { ...grey, color: '#fbbf24', bg: '#2a1a05', border: '#92400e', short: 'Not installed',
+    line: 'Health check could not run. Run 20_health_and_errors.sql once in the Supabase SQL Editor.' }
+  const checks = health.checks || []
+  const bad = checks.filter(c => c.level === 'bad'), warn = checks.filter(c => c.level === 'warn'), unknown = checks.filter(c => c.level === 'unknown')
+  const problems = [...bad, ...warn]
+  if (bad.length) return { color: '#f87171', bg: '#2a0a0a', border: '#7f1d1d', problems, short: `${bad.length} problem${bad.length === 1 ? '' : 's'}`,
+    line: `${bad.length} problem${bad.length === 1 ? '' : 's'} need${bad.length === 1 ? 's' : ''} attention${warn.length ? `, ${warn.length} to look at` : ''}.` }
+  if (warn.length) return { color: '#fbbf24', bg: '#2a1a05', border: '#92400e', problems, short: `${warn.length} to look at`,
+    line: `Nothing broken. ${warn.length} thing${warn.length === 1 ? '' : 's'} to look at.` }
+  if (unknown.length) return { ...grey, short: `${unknown.length} could not run`, line: `${checks.length - unknown.length} checks passed, ${unknown.length} could not run.` }
+  return { color: '#4ade80', bg: '#0d1f0d', border: '#166534', problems, short: 'All good', line: `All ${checks.length} checks passed.` }
+}
+
 function RevenueBars({ days, height = 70 }) {
   const total = (d) => d.recharge + d.pro
   const max = Math.max(...days.map(total), 1)
@@ -98,6 +116,7 @@ export default function AdminDashboard() {
   const [broadcastSent, setBroadcastSent] = useState(null)
   const [revenueData, setRevenueData] = useState([])
   const [revenueError, setRevenueError] = useState(null)   // why the revenue numbers could not load
+  const [health, setHealth] = useState(null)               // { checks, checked_at } or { error } — 20_health_and_errors.sql
   const [popularRoutes, setPopularRoutes] = useState([])
   const [reports, setReports] = useState([])
   const [userFilter, setUserFilter] = useState('all')
@@ -135,6 +154,9 @@ export default function AdminDashboard() {
       // Exact server-side numbers; null until 19_admin_revenue.sql has been run.
       const ov = ovRes.error ? null : ovRes.data
       setRevenueError(ovRes.error ? (ovRes.error.message || 'unknown error') : null)
+
+      // Health check runs beside everything else; the Overview must not wait for it.
+      supabase.rpc('admin_health_check').then(({ data, error }) => setHealth(error || !data ? { error: error?.message || 'No data returned' } : data))
 
       const okBookings = bookingsData.filter(b => ['confirmed', 'completed'].includes(b.status))
       const cancelledBookings = bookingsData.filter(b => b.status === 'cancelled')
@@ -868,7 +890,7 @@ export default function AdminDashboard() {
           }}>⚙️ Apps</button>
           {!['overview','apps'].includes(tab) && (
             <span style={{ padding: '7px 14px', borderRadius: 20, background: '#1a1a1a', color: '#facc15', fontSize: 11, fontWeight: 700, border: '1px solid #facc1544' }}>
-              {{'users':'👥 Users','suspicious':'🛡️ Safety','rides':'🚗 Rides & Bookings','bookings':'🎫 Bookings','broadcast':'📢 Broadcast','reports':'🚨 Reports','feedback':'💡 Feedback','revenue':'💰 Revenue','recharges':'💳 Recharges','cities':'🏙️ Cities','ratings':'⭐ Ratings','referrals':'🎁 Referrals','notify':'📢 Send Notification','subs':'⭐ Subscriptions','live':'🔴 Live Rides','payouts':'💸 Payouts','pending':'⏳ Pending Requests','popup':'🖼️ Home Popup','commutes':'🗺️ Commutes','unpaid':'🧾 Unpaid Fares','audit':'📜 Audit Log','version':'⚙️ App Version'}[tab]}
+              {{'users':'👥 Users','suspicious':'🛡️ Safety','rides':'🚗 Rides & Bookings','bookings':'🎫 Bookings','broadcast':'📢 Broadcast','reports':'🚨 Reports','feedback':'💡 Feedback','revenue':'💰 Revenue','recharges':'💳 Recharges','cities':'🏙️ Cities','ratings':'⭐ Ratings','health':'🩺 Health','referrals':'🎁 Referrals','notify':'📢 Send Notification','subs':'⭐ Subscriptions','live':'🔴 Live Rides','payouts':'💸 Payouts','pending':'⏳ Pending Requests','popup':'🖼️ Home Popup','commutes':'🗺️ Commutes','unpaid':'🧾 Unpaid Fares','audit':'📜 Audit Log','version':'⚙️ App Version'}[tab]}
             </span>
           )}
         </div>
@@ -902,6 +924,26 @@ export default function AdminDashboard() {
                     </div>
                   ))}
                 </div>
+
+                {/* System health — is anything broken right now? Tap for details. */}
+                {(() => {
+                  const h = healthSummary(health)
+                  return (
+                    <div onClick={() => switchTab('health')} role="button" style={{ background: h.bg, border: `1px solid ${h.border}`, borderRadius: 16, padding: 16, marginBottom: 20, cursor: 'pointer' }}>
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                        <div style={{ fontWeight: 700, color: h.color }}>🩺 System health</div>
+                        <span style={{ color: '#666' }}>›</span>
+                      </div>
+                      <div style={{ fontSize: 13, color: '#ddd', marginTop: 6 }}>{h.line}</div>
+                      {h.problems.slice(0, 4).map(c => (
+                        <div key={c.key} style={{ fontSize: 12, color: c.level === 'bad' ? '#fca5a5' : '#fcd34d', marginTop: 4 }}>
+                          {c.level === 'bad' ? '🔴' : '🟡'} {c.title} <b>× {c.count}</b>
+                        </div>
+                      ))}
+                      {h.problems.length > 4 && <div style={{ fontSize: 11, color: '#888', marginTop: 4 }}>+ {h.problems.length - 4} more</div>}
+                    </div>
+                  )
+                })()}
 
                 {/* Active rides by city — live supply at a glance */}
                 {(() => {
@@ -1025,6 +1067,7 @@ export default function AdminDashboard() {
               <div>
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
                 {[
+                  ['health',    '🩺', 'Health',    healthSummary(health).short,  healthSummary(health).color],
                   ['users',     '👥', 'Users',     `${stats?.totalUsers ?? users.length} total`,    '#2563eb'],
                   ['suspicious','🛡️', 'Safety',    (suspiciousUsers.length + reports.length) > 0 ? `${suspiciousUsers.length + reports.length} to review` : 'Clean', '#ef4444'],
                   ['rides',     '🚗', 'Rides & Bookings', 'All rides + bookings',  '#d97706'],
@@ -1665,6 +1708,11 @@ export default function AdminDashboard() {
               <RatingsTab supabase={supabase} />
             )}
 
+            {/* ── HEALTH: data checks + errors from users' phones ── */}
+            {tab === 'health' && (
+              <HealthTab supabase={supabase} />
+            )}
+
             {/* ── REFERRAL TRACKER ── */}
             {tab === 'referrals' && (
               <ReferralsTab supabase={supabase} users={users} />
@@ -2086,6 +2134,133 @@ function CityAnalyticsTab({ supabase }) {
 }
 
 // ── RATINGS MONITOR ──
+// ── Health: is the data consistent, and what is going wrong on users' phones? ──
+function HealthTab({ supabase }) {
+  const [health, setHealth] = useState(null)
+  const [errors, setErrors] = useState(null)
+  const [days, setDays] = useState(7)
+  const [open, setOpen] = useState(null)      // expanded error message
+  const [busy, setBusy] = useState(false)
+
+  async function load(d = days) {
+    setBusy(true)
+    const [h, e] = await Promise.all([supabase.rpc('admin_health_check'), supabase.rpc('admin_client_errors', { p_days: d })])
+    setHealth(h.error || !h.data ? { error: h.error?.message || 'No data returned' } : h.data)
+    setErrors(e.error ? { error: e.error.message } : (e.data || []))
+    setBusy(false)
+  }
+  useEffect(() => { load() }, [])
+
+  async function clear(message) {
+    if (!window.confirm(message == null ? 'Remove ALL recorded errors?' : 'Mark this error as fixed and remove its records?')) return
+    await supabase.rpc('admin_clear_client_errors', { p_message: message })
+    load()
+  }
+
+  if (!health) return <div style={{ color: '#888', padding: 40, textAlign: 'center' }}>Checking…</div>
+  if (health.error) return (
+    <div style={{ background: '#2a1a05', border: '1px solid #92400e', borderRadius: 12, padding: 16, fontSize: 13, color: '#fbbf24', lineHeight: 1.7 }}>
+      ⚠️ The health check is not installed.<br />
+      Run <b>20_health_and_errors.sql</b> once in the Supabase SQL Editor, then reopen this tab.
+      <div style={{ color: '#a16207', fontSize: 11, marginTop: 8, wordBreak: 'break-word' }}>{health.error}</div>
+    </div>
+  )
+
+  const checks = health.checks || []
+  const order = { bad: 0, warn: 1, unknown: 2, ok: 3 }
+  const problems = checks.filter(c => c.level !== 'ok').sort((a, b) => order[a.level] - order[b.level])
+  const passed = checks.filter(c => c.level === 'ok')
+  const look = { bad: ['🔴', '#f87171', '#2a0a0a', '#7f1d1d'], warn: ['🟡', '#fbbf24', '#2a1a05', '#92400e'], unknown: ['⚪', '#9ca3af', '#1a1a1a', '#333'] }
+  const cell = (v) => v == null ? '—' : typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(v) ? fmtIST(v) : String(v)
+  const ago = (ts) => { const m = Math.max(0, Math.round((Date.now() - new Date(ts).getTime()) / 60000)); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago` }
+  const errList = Array.isArray(errors) ? errors : []
+
+  return (
+    <div>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
+        <div style={{ fontSize: 11, color: '#666' }}>Checked {fmtIST(health.checked_at)}</div>
+        <button onClick={() => load()} disabled={busy} style={{ padding: '8px 14px', background: '#222', color: '#fff', border: '1px solid #333', borderRadius: 10, fontSize: 12, fontWeight: 700, cursor: 'pointer', opacity: busy ? 0.5 : 1 }}>{busy ? 'Checking…' : '🔄 Check again'}</button>
+      </div>
+
+      {/* 1. Data checks */}
+      {problems.length === 0 && (
+        <div style={{ background: '#0d1f0d', border: '1px solid #166534', borderRadius: 12, padding: 16, marginBottom: 12, textAlign: 'center', color: '#4ade80', fontWeight: 700 }}>
+          ✅ All {checks.length} data checks passed
+        </div>
+      )}
+      {problems.map(c => {
+        const [icon, color, bg, border] = look[c.level]
+        return (
+          <div key={c.key} style={{ background: bg, border: `1px solid ${border}`, borderRadius: 12, padding: 14, marginBottom: 10 }}>
+            <div style={{ fontWeight: 700, color, fontSize: 14 }}>{icon} {c.title}{c.level !== 'unknown' && <span> × {c.count}</span>}</div>
+            <div style={{ fontSize: 12, color: '#aaa', marginTop: 4, lineHeight: 1.5 }}>{c.why}</div>
+            {c.level === 'unknown' && <div style={{ fontSize: 11, color: '#888', marginTop: 6, wordBreak: 'break-word' }}>This check could not run: {c.error}</div>}
+            {(c.sample || []).map((row, i) => (
+              <div key={i} style={{ background: '#111', borderRadius: 8, padding: '8px 10px', marginTop: 8, fontSize: 12, color: '#ddd', display: 'flex', flexWrap: 'wrap', gap: '4px 12px' }}>
+                {Object.entries(row).map(([k, v]) => <span key={k} style={{ wordBreak: 'break-word' }}><span style={{ color: '#666' }}>{k}:</span> {cell(v)}</span>)}
+              </div>
+            ))}
+            {c.count > (c.sample || []).length && c.level !== 'unknown' && c.key !== 'client_errors_24h' &&
+              <div style={{ fontSize: 11, color: '#888', marginTop: 6 }}>Showing {(c.sample || []).length} of {c.count}.</div>}
+          </div>
+        )
+      })}
+      {passed.length > 0 && problems.length > 0 && (
+        <div style={{ background: '#1a1a1a', border: '1px solid #222', borderRadius: 12, padding: 14, marginBottom: 10 }}>
+          <div style={{ fontSize: 12, color: '#4ade80', fontWeight: 700, marginBottom: 6 }}>✅ {passed.length} checks passed</div>
+          {passed.map(c => <div key={c.key} style={{ fontSize: 12, color: '#666', padding: '2px 0' }}>✓ {c.title}</div>)}
+        </div>
+      )}
+
+      {/* 2. Errors from users' phones */}
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', margin: '22px 0 10px' }}>
+        <div style={{ fontWeight: 700, color: '#facc15' }}>📱 Errors on users' phones</div>
+        <div style={{ display: 'flex', gap: 6 }}>
+          {[1, 7, 30].map(d => (
+            <button key={d} onClick={() => { setDays(d); load(d) }} style={{ padding: '5px 10px', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer', border: '1px solid #333', background: days === d ? '#facc15' : '#1a1a1a', color: days === d ? '#111' : '#888' }}>{d === 1 ? '24h' : `${d}d`}</button>
+          ))}
+        </div>
+      </div>
+      {errors?.error && <div style={{ color: '#fbbf24', fontSize: 12 }}>Could not load errors: {errors.error}</div>}
+      {Array.isArray(errors) && errList.length === 0 && (
+        <div style={{ background: '#1a1a1a', border: '1px solid #222', borderRadius: 12, padding: 20, textAlign: 'center', color: '#666', fontSize: 13 }}>
+          No errors recorded in this period.
+          <div style={{ fontSize: 11, color: '#555', marginTop: 6 }}>Errors are recorded only from phones running the new app build.</div>
+        </div>
+      )}
+      {errList.map(e => {
+        const isOpen = open === e.message
+        const kindLabel = { crash: '💥 Screen crashed', promise: '⚠️ Action failed', api: '🚫 Server refused', manual: '📝 Logged' }[e.kind] || e.kind
+        return (
+          <div key={e.kind + e.message} style={{ background: '#1a1a1a', border: '1px solid #222', borderRadius: 12, padding: 14, marginBottom: 10 }}>
+            <div onClick={() => setOpen(isOpen ? null : e.message)} style={{ cursor: 'pointer' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 11, color: '#888' }}>
+                <span>{kindLabel}</span><span>{ago(e.last_seen)}</span>
+              </div>
+              <div style={{ fontSize: 13, color: '#fff', fontWeight: 600, margin: '6px 0', wordBreak: 'break-word' }}>{e.message}</div>
+              <div style={{ fontSize: 12, color: '#aaa' }}>
+                <b style={{ color: '#f87171' }}>{e.times}×</b> · {e.users} user{e.users === 1 ? '' : 's'}
+                {e.paths?.length ? <span> · {e.paths.join(', ')}</span> : null}
+                {e.platforms?.length ? <span> · {e.platforms.join(', ')}</span> : null}
+              </div>
+            </div>
+            {isOpen && (
+              <div style={{ marginTop: 10, borderTop: '1px solid #222', paddingTop: 10, fontSize: 11, color: '#888', lineHeight: 1.6 }}>
+                {e.who?.length ? <div>Seen by: {e.who.join(', ')}</div> : null}
+                <div>First seen {fmtIST(e.first_seen)} · last seen {fmtIST(e.last_seen)}{e.build ? ` · build ${e.build}` : ''}</div>
+                {e.extra && <div style={{ wordBreak: 'break-word' }}>Where: {e.extra}</div>}
+                {e.stack && <pre style={{ background: '#111', borderRadius: 8, padding: 8, marginTop: 8, whiteSpace: 'pre-wrap', wordBreak: 'break-word', color: '#aaa', fontSize: 10, maxHeight: 180, overflow: 'auto' }}>{e.stack}</pre>}
+                <button onClick={() => clear(e.message)} style={{ marginTop: 8, padding: '6px 12px', background: '#052e16', color: '#4ade80', border: '1px solid #166534', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>✓ Fixed — remove</button>
+              </div>
+            )}
+          </div>
+        )
+      })}
+      {errList.length > 1 && <button onClick={() => clear(null)} style={{ width: '100%', padding: 10, background: 'none', color: '#666', border: '1px dashed #333', borderRadius: 10, fontSize: 12, cursor: 'pointer' }}>Remove all recorded errors</button>}
+    </div>
+  )
+}
+
 function RatingsTab({ supabase }) {
   const [ratings, setRatings] = useState([])
   const [lowUsers, setLowUsers] = useState([])
