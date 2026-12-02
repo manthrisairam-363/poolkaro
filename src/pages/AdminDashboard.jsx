@@ -131,6 +131,14 @@ export default function AdminDashboard() {
   useEffect(() => {
     if (profile === undefined) return
     if (!profile?.is_admin) { navigate('/'); return }
+    // Opened from an admin alert: /admin?tab=pending, /admin?tab=rides&view=bookings ...
+    try {
+      const q = new URLSearchParams(window.location.search)
+      const wanted = q.get('tab')
+      if (wanted && /^[a-z]+$/.test(wanted)) setTab(wanted)
+      if (q.get('view') === 'bookings') setRideFilter('bookings')
+      if (wanted) window.history.replaceState(null, '', '/admin')   // apply once; later refreshes must not yank the tab back
+    } catch (_) {}
     fetchAll()
   }, [profile])
 
