@@ -8,6 +8,18 @@ import { getCompanyFromEmail } from '../lib/companyDomains'
 import { CITIES, CITY_NAMES, cityKeyFor } from '../lib/cities'
 import NotificationBell from '../components/NotificationBell'
 
+// Which admin screen an admin alert belongs to (matched on the alert's title). Keep in step with public/sw.js.
+function adminAlertTarget(t) {
+  if (/new ride request waiting/i.test(t)) return '/admin?tab=pending'
+  if (/booking confirmed — ₹/i.test(t)) return '/admin?tab=rides&view=bookings'
+  if (/pro subscription purchased/i.test(t)) return '/admin?tab=subs'
+  if (/wallet recharge — ₹/i.test(t)) return '/admin?tab=recharges'
+  if (/new user|new member|new sign ?up|signed up|joined carpoolkaro/i.test(t)) return '/admin?tab=users'
+  if (/new feedback|feedback received/i.test(t)) return '/admin?tab=feedback'
+  if (/message reported|new report/i.test(t)) return '/admin?tab=suspicious'
+  return null
+}
+
 export default function Profile() {
   const { user, profile, signOut, fetchProfile } = useAuth()
   const [pushState, setPushState] = useState('off')
@@ -179,6 +191,9 @@ export default function Profile() {
           <NotificationBell onNotificationClick={(n) => {
             const t = n?.title || ''
             const bId = n?.booking_id
+            // Admin alerts open the matching admin screen (they used to fall through to Home).
+            const adminUrl = profile?.is_admin ? adminAlertTarget(t) : null
+            if (adminUrl) { navigate(adminUrl); return }
             if (bId && (t.startsWith('💬') || t.includes('📍') || t.includes('📡'))) navigate(`/chat/${bId}`)
             else if (bId && (n?.type === 'rating' || t.toLowerCase().includes('rate'))) navigate(`/live/${bId}?rate=true`)
             else if (bId && (n?.type === 'ride_start' || t.toLowerCase().includes('started'))) navigate(`/live/${bId}`)
