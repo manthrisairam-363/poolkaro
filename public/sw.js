@@ -73,9 +73,23 @@ self.addEventListener('push', (e) => {
 })
 
 // Notification click
+// Admin alerts arrive without a target screen. Work it out from the title so a tap opens the right
+// admin page instead of Home. These titles are only ever sent to the admin. Keep in step with Profile.jsx.
+function adminAlertTarget(t) {
+  if (/new ride request waiting/i.test(t)) return '/admin?tab=pending'
+  if (/booking confirmed — ₹/i.test(t)) return '/admin?tab=rides&view=bookings'
+  if (/pro subscription purchased/i.test(t)) return '/admin?tab=subs'
+  if (/wallet recharge — ₹/i.test(t)) return '/admin?tab=recharges'
+  if (/new user|new member|new sign ?up|signed up|joined carpoolkaro/i.test(t)) return '/admin?tab=users'
+  if (/new feedback|feedback received/i.test(t)) return '/admin?tab=feedback'
+  if (/message reported|new report/i.test(t)) return '/admin?tab=suspicious'
+  return null
+}
+
 self.addEventListener('notificationclick', (e) => {
   e.notification.close()
-  const url = e.notification.data?.url || '/'
+  let url = e.notification.data?.url || '/'
+  if (url === '/') url = adminAlertTarget(e.notification.title || '') || '/'
   e.waitUntil(
     clients.matchAll({ type: 'window' }).then(windowClients => {
       for (const client of windowClients) {
