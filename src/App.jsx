@@ -4,6 +4,7 @@ import { supabase } from './lib/supabase'
 import { detectPlatform } from './lib/platform'
 import RequestRide from './pages/RequestRide'
 import DeleteAccount from './pages/DeleteAccount'
+import StopEmails from './pages/StopEmails'
 import CommuteSetup from './components/CommuteSetup'
 import { AuthProvider, useAuth } from './lib/AuthContext'
 import Login from './pages/Login'
@@ -245,6 +246,7 @@ function AppRoutes() {
   // Uses the router location (not window.location) so the page follows back/forward.
   const publicPath = location.pathname.replace(/\/+$/, '')
   if (publicPath === '/delete-account') return <DeleteAccount />
+  if (publicPath === '/stop-emails') return <StopEmails />
   if (publicPath === '/terms') return <TermsPrivacy key="terms" initialTab="terms" />
   if (publicPath === '/privacy') return <TermsPrivacy key="privacy" initialTab="privacy" />
   if (publicPath === '/refund-policy') return <TermsPrivacy key="refund" initialTab="terms" focusId="sec-terms-4" />
