@@ -5,6 +5,7 @@ import { platformText } from '../lib/platform'
 import { useAuth } from '../lib/AuthContext'
 import { CITY_NAMES } from '../lib/cities'
 import { formatTime, formatDate } from '../lib/utils'
+import PickupPoints, { pointsText } from '../components/PickupPoints'
 
 // How a profile's role is shown across the dashboard
 const ROLE_META = {
@@ -358,7 +359,7 @@ export default function AdminDashboard() {
     const vNumber = r.vehicle_number || r.profiles?.vehicle_number || ''
     const vehicleLine = vModel || vNumber ? `\n🚘 Vehicle: ${vModel}${vNumber ? ` (${vNumber})` : ''}` : ''
     const bookLink = r.ride_code ? `https://app.carpoolkaro.com/r/${r.ride_code}` : 'https://app.carpoolkaro.com'
-    const msg = `🚗 Carpool Available — ${dateStr}\n\n🕘 Ride Time: ${timeStr}\n👤 Name: ${r.profiles?.full_name || ''}${vehicleLine}\n\n📍 From: ${r.from_location}\n📍 To: ${r.to_location}\n${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}💰 Fare: ₹${r.fare} per seat\n💺 Seats Available: ${r.seats_available}\n\n🔗 Book this ride: ${bookLink}`
+    const msg = `🚗 Carpool Available — ${dateStr}\n\n🕘 Ride Time: ${timeStr}\n👤 Name: ${r.profiles?.full_name || ''}${vehicleLine}\n\n📍 From: ${r.from_location}\n📍 To: ${r.to_location}\n${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}${pointsText(r)}💰 Fare: ₹${r.fare} per seat\n💺 Seats Available: ${r.seats_available}\n\n🔗 Book this ride: ${bookLink}`
     window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank')
   }
 
@@ -1828,6 +1829,7 @@ function RideDetailPanel({ ride, supabase, onClose }) {
         <div style={{ fontSize: 12, color: '#888', marginBottom: 14 }}>
           Seats: {ride.seats_available}/{ride.seats_total} available · <span style={{ color: statusColor[ride.status] || '#888' }}>● {ride.status}</span>
         </div>
+        <PickupPoints ride={ride} dark />
         {ride.route_description && <div style={{ fontSize: 11, color: '#666', background: '#1a1a1a', borderRadius: 8, padding: '8px 10px', marginBottom: 14 }}>🛣️ {ride.route_description}</div>}
 
         {/* Bookings */}
@@ -2685,7 +2687,7 @@ function LiveRidesTab({ supabase }) {
 
 📍 From: ${r.from_location}
 📍 To: ${r.to_location}
-${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}💰 Fare: ₹${r.fare} per seat
+${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}${pointsText(r)}💰 Fare: ₹${r.fare} per seat
 💺 Seats Available: ${r.seats_available}
 
 🔗 Book on CarpoolKaro: https://app.carpoolkaro.com`
