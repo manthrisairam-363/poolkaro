@@ -194,7 +194,7 @@ export default function Profile() {
             // Admin alerts open the matching admin screen (they used to fall through to Home).
             const adminUrl = profile?.is_admin ? adminAlertTarget(t) : null
             if (adminUrl) { navigate(adminUrl); return }
-            if (/on your route/i.test(t)) { navigate('/?day=next'); return }
+            if (/on your route|going your way/i.test(t)) { navigate('/?day=next'); return }
             if (bId && (t.startsWith('💬') || t.includes('📍') || t.includes('📡'))) navigate(`/chat/${bId}`)
             else if (bId && (n?.type === 'rating' || t.toLowerCase().includes('rate'))) navigate(`/live/${bId}?rate=true`)
             else if (bId && (n?.type === 'ride_start' || t.toLowerCase().includes('started'))) navigate(`/live/${bId}`)
