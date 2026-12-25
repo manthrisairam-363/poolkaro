@@ -3,7 +3,8 @@ import { formatTime, formatDate } from '../lib/utils'
 import { getCompanyFromEmail } from '../lib/companyDomains'
 import DriverProfileModal from '../components/DriverProfileModal'
 import GuidedTour from '../components/GuidedTour'
-import HomePopup from '../components/HomePopup'
+import HomePopup, { nextPopup } from '../components/HomePopup'
+import PinPrompt from '../components/PinPrompt'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
@@ -131,7 +132,7 @@ export default function Home() {
         window.history.replaceState(window.history.state, '', window.location.pathname)
         const tomorrowIST = new Date(nowIST.getTime() + 86400000).toISOString().split('T')[0]
         const iso = want === 'next' ? (nowIST.getUTCHours() < 12 ? todayIST : tomorrowIST) : want
-        if (/^\d{4}-\d{2}-\d{2}$/.test(iso) && iso >= todayIST) { sessionStorage.setItem('ck_home_day', iso); return iso }
+        if (/^\d{4}-\d{2}-\d{2}$/.test(iso) && iso >= todayIST) { sessionStorage.setItem('ck_home_day', iso); sessionStorage.setItem('ck_skip_prompts', '1'); return iso }
       }
     } catch (_) {}
     try { const saved = sessionStorage.getItem('ck_home_day'); if (saved && saved >= todayIST) return saved } catch (_) {}
@@ -160,6 +161,8 @@ export default function Home() {
   const [announcement, setAnnouncement] = useState('')
   const [maintenance, setMaintenance] = useState(false)
   const [popups, setPopups] = useState([])
+  // 'wait' until settings load; then whether an admin popup is due on this visit (the pin prompt gives way to it).
+  const [popupDue, setPopupDue] = useState('wait')
   // The user's saved daily commute — used to rank rides on their route first.
   const [myCommute, setMyCommute] = useState(null)
   useEffect(() => {
@@ -173,7 +176,12 @@ export default function Home() {
   const nearPickup = (r) => {
     if (r.driver_id === user?.id) return null
     const d = rideDistances(r, myCommute)
-    return d && d.pickupM != null && d.pickupM <= NEAR_PICKUP_M ? d.pickupM : null
+    if (!d || d.pickupM == null || d.pickupM > NEAR_PICKUP_M) return null
+    // It must also END on my side: an evening ride starting at my office but going across the city is not mine.
+    if (d.dropM != null) return d.dropM <= 5000 ? d.pickupM : null
+    const c = myCommute, evening = d.pickupFrom === 'office'
+    const end = evening ? endScore(profile?.city, c.home_label, c.home_zone, r.to_location) : endScore(profile?.city, c.office_label, c.office_zone, r.to_location)
+    return end >= 1.5 ? d.pickupM : null
   }
 
   // Fetch app settings
@@ -186,8 +194,10 @@ export default function Home() {
       setMaintenance(map.maintenance_mode === 'true')
       try {
         const v = map.home_popup ? JSON.parse(map.home_popup) : []
-        setPopups(Array.isArray(v) ? v : (v && v.image_url ? [v] : []))
-      } catch (_) { setPopups([]) }
+        const list = Array.isArray(v) ? v : (v && v.image_url ? [v] : [])
+        setPopups(list)
+        setPopupDue(nextPopup(list, profile) ? 'yes' : 'no')
+      } catch (_) { setPopups([]); setPopupDue('no') }
     }
     fetchSettings()
   }, [])
@@ -892,6 +902,7 @@ export default function Home() {
       <BottomNav />
       <GuidedTour />
       {!maintenance && <HomePopup popups={popups} />}
+      {!maintenance && <PinPrompt commute={myCommute} blocked={popupDue !== 'no'} />}
       {selectedDriver && <DriverProfileModal driverId={selectedDriver} onClose={() => setSelectedDriver(null)} />}
     </div>
   )
