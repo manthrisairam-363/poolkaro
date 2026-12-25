@@ -5,6 +5,7 @@ import { useAuth } from '../lib/AuthContext'
 import PayFare from '../components/PayFare'
 import { formatTime, formatDate } from '../lib/utils'
 import { getCompanyFromEmail } from '../lib/companyDomains'
+import PickupPoints from '../components/PickupPoints'
 
 export default function BookRide() {
   const { id } = useParams()
@@ -302,6 +303,7 @@ export default function BookRide() {
               <span style={{ fontSize: 13, fontWeight: 600 }}>{v}</span>
             </div>
           ))}
+          <PickupPoints ride={ride} />
           {ride.route_description && (
             <div style={{ background: '#f0f4ff', borderRadius: 8, padding: '8px 10px', fontSize: 12, color: '#444' }}>
               🛣️ {ride.route_description}
