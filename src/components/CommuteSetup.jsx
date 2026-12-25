@@ -85,6 +85,7 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
   const [askEvening, setAskEvening] = useState(false)   // "5:30 AM — did you mean 5:30 PM?"
 
   // Opened from the "set your exact spot" popup: go straight to the pins.
+  const [movedFrom, setMovedFrom] = useState('')          // set when the saved commute is for another city
   const pinsRef = useRef(null)
   const [loaded, setLoaded] = useState(false)
   useEffect(() => {
@@ -98,14 +99,18 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
     supabase.from('commute_schedules').select('*').eq('user_id', user.id).maybeSingle().then(({ data }) => {
       setLoaded(true)
       if (!data) return
-      setHome({ custom: data.home_custom, label: data.home_label, area: data.home_area, zone: data.home_zone })
-      setOffice({ custom: data.office_custom, label: data.office_label, area: data.office_area, zone: data.office_zone })
+      // The saved commute is for another city (28_city_ratings_health.sql): keep times, days and fare, ask for places again.
+      const moved = !!data.city && cityKeyFor(data.city) !== cityKeyFor(profile?.city)
+      if (moved) setMovedFrom(data.city)
+      if (!moved) setHome({ custom: data.home_custom, label: data.home_label, area: data.home_area, zone: data.home_zone })
+      if (!moved) setOffice({ custom: data.office_custom, label: data.office_label, area: data.office_area, zone: data.office_zone })
       if (data.morning_time) setMorning(data.morning_time.slice(0, 5))
       if (data.evening_time) setEvening(data.evening_time.slice(0, 5))
       if (data.working_days?.length) setDays(data.working_days)
       if (data.seats_offered) setSeats(data.seats_offered)
       if (data.usual_fare) setFare(String(data.usual_fare))
       if (typeof data.auto_post === 'boolean') setAutoPost(data.auto_post)
+      if (moved) return
       setHomePoint(data.home_point || ''); setOfficePoint(data.office_point || '')
       setHomePin(data.home_lat != null ? { lat: data.home_lat, lng: data.home_lng } : null)
       setOfficePin(data.office_lat != null ? { lat: data.office_lat, lng: data.office_lng } : null)
@@ -183,6 +188,11 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       </div>
 
       <div style={{ background: '#1a1a1a', borderRadius: 20, padding: 20, flex: 1 }}>
+        {movedFrom && (
+          <div style={{ background: 'rgba(250,204,21,0.1)', border: '1px solid #facc15', borderRadius: 12, padding: 12, marginBottom: 14, fontSize: 13, color: '#fde68a', lineHeight: 1.5 }}>
+            📍 Your city is now <b>{profile?.city || 'Hyderabad'}</b>. Your old home and office were in {movedFrom}, so please choose them again.
+          </div>
+        )}
         {error && <div style={{ color: '#ef4444', fontSize: 12, marginBottom: 12 }}>{error}</div>}
 
         <AreaField label="🏠 Home area" zones={zones} value={home} onChange={setHome} city={profile?.city} />
@@ -193,11 +203,14 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
             <label style={fieldLabel}>🌅 Leave home</label>
             <input type="time" value={morning} onChange={e => setMorning(e.target.value)}
               style={{ width: '100%', padding: '11px 12px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+            <div style={{ fontSize: 12, color: '#aaa', marginTop: 5 }}>{morning ? formatTime(morning) : ''}</div>
           </div>
           <div style={{ flex: 1 }}>
             <label style={fieldLabel}>🌆 Leave office</label>
             <input type="time" value={evening} onChange={e => setEvening(e.target.value)}
-              style={{ width: '100%', padding: '11px 12px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+              style={{ width: '100%', padding: '11px 12px', background: '#222', border: `1.5px solid ${eveningLooksAM(morning, evening) ? '#f87171' : '#333'}`, borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+            {/* Phones set to 24-hour time show no AM/PM in the picker, so say it in words. */}
+            <div style={{ fontSize: 12, color: eveningLooksAM(morning, evening) ? '#f87171' : '#aaa', marginTop: 5 }}>{evening ? formatTime(evening) : ''}{eveningLooksAM(morning, evening) ? ' in the morning?' : ''}</div>
           </div>
         </div>
 

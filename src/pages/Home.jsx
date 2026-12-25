@@ -309,14 +309,23 @@ export default function Home() {
     const istOffset = 5.5 * 60 * 60 * 1000
     const today = new Date(Date.now() + istOffset).toISOString().split('T')[0]
 
-    const { data } = await supabase
+    const q = (cols) => supabase
       .from('ride_requests')
-      .select('*, profiles(full_name, is_verified, work_email, work_email_verified, email)')
+      .select(`*, profiles(${cols})`)
       .eq('status', 'active')
       .gte('ride_date', today)
       .order('created_at', { ascending: false })
+    // A request has no city of its own, so the requester's city is read with it.
+    let { data, error } = await q('full_name, is_verified, work_email, work_email_verified, email, city')
+    if (error) ({ data } = await q('full_name, is_verified, work_email, work_email_verified, email'))   // never lose the list over one column
 
-    setRequests(data || [])
+    // Only requests from my own city (mine always), and not ones whose time passed over an hour ago.
+    const myCity = profile?.city || 'Hyderabad'
+    setRequests((data || []).filter(r => {
+      if (r.rider_id === user?.id) return true
+      if (r.profiles && 'city' in r.profiles && (r.profiles.city || 'Hyderabad') !== myCity) return false
+      return minutesSinceDeparture(r) <= 60
+    }))
 
     // Check if current user has an active request
     const mine = (data || []).find(r => r.rider_id === user?.id)
@@ -444,6 +453,12 @@ export default function Home() {
   // "On your route" = pickup within 3 km of my pin, or at least one end matches the commute by area/zone.
   const isOnRoute = (r) => !!myCommute && (nearPickup(r) != null || commuteScore(myCommute, r, profile?.city) >= 1.5)
   const onRouteCount = myCommute ? filtered.filter(r => r.driver_id !== user?.id && isOnRoute(r)).length : 0
+  // Rider requests, most relevant first: ones on MY commute route, then the rest of my city.
+  const reqOnRoute = (r) => !!myCommute && commuteScore(myCommute, r, profile?.city) >= 1.5
+  const sortedRequests = [...requests].sort((a, b) => (reqOnRoute(b) ? 1 : 0) - (reqOnRoute(a) ? 1 : 0))
+  // The banner above the rides interrupts, so it shows only requests an owner can serve: on my route
+  // when I have a commute saved, otherwise anything in my city.
+  const bannerRequests = sortedRequests.filter(r => r.rider_id !== user?.id && (!myCommute || reqOnRoute(r)))
   // Nudge: rides have exact pickup pins, but I haven't pinned my own home/office yet.
   const myPinsMissing = !!myCommute && myCommute.home_lat == null && myCommute.office_lat == null
   const ridesHavePins = filtered.some(r => r.driver_id !== user?.id && r.pickup_lat != null)
@@ -655,12 +670,12 @@ export default function Home() {
         )}
 
         {/* Rider requests for drivers */}
-        {filter !== 'requests' && requests.filter(r => r.rider_id !== user?.id).length > 0 && (
+        {filter !== 'requests' && bannerRequests.length > 0 && (
           <div style={{ background: '#eff6ff', borderRadius: 12, padding: '10px 12px', marginBottom: 10, border: '1px solid #bfdbfe' }}>
             <div style={{ fontSize: 10, fontWeight: 700, color: '#2563eb', marginBottom: 5 }}>
-              🙋 {requests.filter(r => r.rider_id !== user?.id).length} RIDERS LOOKING FOR A RIDE
+              🙋 {bannerRequests.length} {bannerRequests.length === 1 ? 'RIDER' : 'RIDERS'} LOOKING FOR A RIDE{myCommute ? ' ON YOUR ROUTE' : ''}
             </div>
-            {requests.filter(r => r.rider_id !== user?.id).slice(0,2).map(req => (
+            {bannerRequests.slice(0,2).map(req => (
               <div key={req.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0', borderTop: '1px solid #dbeafe' }}>
                 <div>
                   <div style={{ fontSize: 11, color: '#1e40af', fontWeight: 600 }}>{req.from_location} → {req.to_location}</div>
@@ -681,7 +696,7 @@ export default function Home() {
             <button onClick={() => navigate('/request')} style={{ width: '100%', padding: 13, background: '#0f172a', color: '#facc15', border: 'none', borderRadius: 12, fontSize: 14, fontWeight: 700, cursor: 'pointer', marginBottom: 12 }}>
               + Post My Ride Request
             </button>
-            {requests.map(req => {
+            {sortedRequests.map(req => {
               const initials = req.profiles?.full_name?.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase() || '?'
               const co = getCompanyFromEmail(req.profiles?.work_email_verified ? req.profiles?.work_email : req.profiles?.email)
               return (
@@ -692,6 +707,7 @@ export default function Home() {
                       <div style={{ fontWeight: 700, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
                         {req.profiles?.full_name}
                         {req.rider_id === user?.id && <span style={{ background: '#facc15', borderRadius: 5, padding: '1px 6px', fontSize: 9, fontWeight: 700, color: '#111' }}>YOURS</span>}
+                        {req.rider_id !== user?.id && reqOnRoute(req) && <span style={{ background: '#dcfce7', borderRadius: 5, padding: '1px 6px', fontSize: 9, fontWeight: 700, color: '#166534' }}>ON YOUR ROUTE</span>}
                         {co && <span style={{ background: '#f8fafc', color: '#334155', fontSize: 9, padding: '1px 6px', borderRadius: 6, fontWeight: 700 }}>{co.name}</span>}
                       </div>
                       <div style={{ fontSize: 11, color: '#888' }}>Needs {req.seats_needed} seat{req.ride_time ? ` · ${formatTime(req.ride_time)}` : ''} · {new Date(req.ride_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</div>

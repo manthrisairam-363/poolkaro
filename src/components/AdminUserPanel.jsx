@@ -163,7 +163,8 @@ export default function AdminUserPanel({ u, users, extra, balance, flags, onClos
             {commute === undefined ? <div style={{ fontSize: 12, color: '#666' }}>Loading…</div>
               : commute === null ? <div style={{ fontSize: 13, color: '#f87171' }}>Commute not filled yet</div>
               : (<>
-                <div style={{ fontSize: 15, fontWeight: 700 }}>{commute.home_label} → {commute.office_label}</div>
+                <div style={{ fontSize: 15, fontWeight: 700 }}>{commute.home_label}{commute.home_custom ? ' ✏️' : ''} → {commute.office_label}{commute.office_custom ? ' ✏️' : ''}</div>
+                {commute.city && commute.city !== (u.city || 'Hyderabad') && <div style={{ fontSize: 12, color: '#f87171', marginTop: 4 }}>This commute is in {commute.city}, but the profile says {u.city || 'Hyderabad'}. Fix it in Commutes.</div>}
                 <div style={{ fontSize: 12, color: '#aaa', margin: '4px 0 8px', lineHeight: 1.6 }}>
                   🌅 {fmtHHMM(commute.morning_time)} · 🌆 {fmtHHMM(commute.evening_time)} · {(commute.working_days || []).map(d => ['', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'][d]).join(' ')}
                   {owner && <><br />💺 {commute.seats_offered ?? '—'} seats · ₹{commute.usual_fare ?? '—'} · auto-post {commute.auto_post ? 'ON' : 'off'}</>}
