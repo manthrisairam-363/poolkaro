@@ -90,6 +90,8 @@ self.addEventListener('notificationclick', (e) => {
   e.notification.close()
   let url = e.notification.data?.url || '/'
   if (url === '/') url = adminAlertTarget(e.notification.title || '') || '/'
+  // Evening "rides on your route" message → Home on the day it is about.
+  if (url === '/' && /on your route/i.test(e.notification.title || '')) url = '/?day=next'
   e.waitUntil(
     clients.matchAll({ type: 'window' }).then(windowClients => {
       for (const client of windowClients) {
