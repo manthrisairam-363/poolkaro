@@ -69,6 +69,7 @@ export async function writeWithFallback(write, payload) {
 // ── Form field: a name riders read + an exact pin on the map ──
 export function PointField({ label, placeholder, value, onText, pin, onPin, otherPin, otherLabel, areaHint, city, dark = false, pickerTitle }) {
   const [open, setOpen] = useState(false)
+  const [undo, setUndo] = useState(null)   // the owner's own text, replaced by the map's name for the spot
   const pinned = pin && hasPin(pin.lat, pin.lng)
   const clash = pinned && sameSpot(pin, otherPin)
   const inp = dark
@@ -77,7 +78,7 @@ export function PointField({ label, placeholder, value, onText, pin, onPin, othe
   return (
     <div style={{ marginBottom: 12 }}>
       {label && <div style={{ fontSize: 12, fontWeight: 600, color: dark ? '#aaa' : '#334155', marginBottom: 4 }}>{label}</div>}
-      <input style={inp} maxLength={POINT_MAX} placeholder={placeholder} value={value} onChange={e => onText(e.target.value)} />
+      <input style={inp} maxLength={POINT_MAX} placeholder={placeholder} value={value} onChange={e => { onText(e.target.value); setUndo(null) }} />
       <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' }}>
         <button type="button" onClick={() => setOpen(true)} style={{
           border: 'none', borderRadius: 9, padding: '8px 12px', fontSize: 12.5, fontWeight: 700, cursor: 'pointer',
@@ -93,6 +94,15 @@ export function PointField({ label, placeholder, value, onText, pin, onPin, othe
           </>
         )}
       </div>
+      {undo != null && (
+        <div style={{ fontSize: 11.5, color: dark ? '#9ca3af' : '#64748b', marginTop: 6 }}>
+          Name filled from the map.{' '}
+          <button type="button" onClick={() => { onText(undo); setUndo(null) }} style={{ background: 'none', border: 'none', padding: 0, color: '#2563eb', fontSize: 11.5, fontWeight: 600, cursor: 'pointer' }}>
+            Keep my text: “{undo.length > 40 ? undo.slice(0, 40) + '…' : undo}”
+          </button>
+          <div style={{ marginTop: 2 }}>Tip: add a landmark, e.g. “…, near the metro gate 2”.</div>
+        </div>
+      )}
       {clash && (
         <div style={{ fontSize: 12, color: '#dc2626', fontWeight: 600, marginTop: 6 }}>
           ⚠️ This pin is at the same place as the {otherLabel || 'other point'}. Set the right spot for each.
@@ -101,7 +111,13 @@ export function PointField({ label, placeholder, value, onText, pin, onPin, othe
       {open && (
         <Suspense fallback={<div style={{ position: 'fixed', inset: 0, zIndex: 9000, background: '#fff', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b' }}>Loading map…</div>}>
           <MapPicker title={pickerTitle || label} initial={pinned ? pin : null} areaHint={value || areaHint} city={city}
-            onClose={() => setOpen(false)} onConfirm={(c) => { onPin(c); setOpen(false) }} />
+            onClose={() => setOpen(false)}
+            onConfirm={(c) => {
+              onPin({ lat: c.lat, lng: c.lng })
+              // Replace the typed name with the map's name for the pinned spot, and offer the old text back.
+              if (c.label && c.label !== value) { if (value.trim()) setUndo(value); else setUndo(null); onText(c.label) }
+              setOpen(false)
+            }} />
         </Suspense>
       )}
     </div>
