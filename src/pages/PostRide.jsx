@@ -6,6 +6,7 @@ import { useAuth } from '../lib/AuthContext'
 import BottomNav from '../components/BottomNav'
 import LocationInput from '../components/LocationInput'
 import { findRideConflicts, conflictMessage, fmtDate } from '../lib/rideConflict'
+import PickupPoints, { pointsText, POINT_MAX, withoutPoints, isMissingPointColumn } from '../components/PickupPoints'
 
 const inp = { width: '100%', padding: '11px 14px', border: '1.5px solid #e5e7eb', borderRadius: 10, fontSize: 14, background: '#fafafa', fontFamily: 'inherit', boxSizing: 'border-box' }
 const label = { fontSize: 12, fontWeight: 600, color: '#555', marginBottom: 5, display: 'block' }
@@ -20,6 +21,7 @@ export default function PostRide() {
   const [form, setForm] = useState({
     ride_type: 'to_office', ride_date: today, ride_time: '',
     from_location: '', to_location: '', route_description: '',
+    pickup_point: '', drop_point: '',
     fare: '', seats_available: '2', recurring: 'once',
   })
   const [loading, setLoading] = useState(false)
@@ -33,7 +35,7 @@ export default function PostRide() {
   useEffect(() => {
     if (!user?.id) return
     supabase.from('rides')
-      .select('from_location, to_location, route_description, fare, ride_type')
+      .select('*')
       .eq('driver_id', user.id)
       .order('created_at', { ascending: false })
       .limit(1)
@@ -48,6 +50,8 @@ export default function PostRide() {
       from_location: lastRide.from_location || '',
       to_location: lastRide.to_location || '',
       route_description: lastRide.route_description || '',
+      pickup_point: lastRide.pickup_point || '',
+      drop_point: lastRide.drop_point || '',
       fare: lastRide.fare ? String(lastRide.fare) : '',
       ride_type: lastRide.ride_type || f.ride_type,
     }))
@@ -91,7 +95,7 @@ export default function PostRide() {
 
 📍 From: ${form.from_location}
 📍 To: ${form.to_location}
-${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}
+${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}${pointsText(form)}
 💰 Fare: ₹${form.fare} per seat
 💺 Seats Available: ${form.seats_available}
 
@@ -239,6 +243,8 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}
       driver_id: user.id, ride_type: form.ride_type, ride_time: form.ride_time,
       from_location: form.from_location, to_location: form.to_location,
       route_description: form.route_description || null,
+      pickup_point: form.pickup_point.trim() || null,
+      drop_point: form.drop_point.trim() || null,
       fare: Number(form.fare), seats_available: Number(form.seats_available),
       seats_total: Number(form.seats_available),
       vehicle_model: profile.vehicle_model, vehicle_number: profile.vehicle_number,
@@ -246,7 +252,9 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}
       city: profile?.city || 'Hyderabad',
     }
     const rideObjects = dates.map(date => ({ ...rideBase, ride_date: date }))
-    const { data: insertedRides, error: err } = await supabase.from('rides').insert(rideObjects).select('id, ride_code')
+    let { data: insertedRides, error: err } = await supabase.from('rides').insert(rideObjects).select('id, ride_code')
+    // Database not updated yet (24_pickup_points.sql not run): post the ride without the points rather than fail.
+    if (isMissingPointColumn(err)) ({ data: insertedRides, error: err } = await supabase.from('rides').insert(rideObjects.map(withoutPoints)).select('id, ride_code'))
     setLoading(false)
     if (err) { setError(err.message); return }
     const ridesPosted = dates.length
@@ -363,6 +371,9 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}
               const temp = form.from_location
               set('from_location', form.to_location)
               set('to_location', temp)
+              const tp = form.pickup_point
+              set('pickup_point', form.drop_point)
+              set('drop_point', tp)
             }}
             style={{
               width: 36, height: 36, borderRadius: '50%',
@@ -377,6 +388,16 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}
         </div>
 
         <LocationInput label="To (Destination) *" value={form.to_location} onChange={v => set('to_location', v)} placeholder="e.g. GAR Kokapet, Financial District" city={profile?.city} error={fieldErrors.to_location} inputRef={toRef} />
+
+        {/* Exact points — optional, but riders can't find you from an area name alone */}
+        <div style={{ background: '#f8fafc', border: '1.5px dashed #cbd5e1', borderRadius: 12, padding: 12, marginBottom: 14 }}>
+          <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 2 }}>📌 Exact pickup & drop points (optional)</div>
+          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>A landmark riders can find, e.g. "Uppal metro station, gate 2". Shown on your ride with a map link.</div>
+          <span style={label}>Pickup point</span>
+          <input style={{ ...inp, marginBottom: 10 }} maxLength={POINT_MAX} placeholder="e.g. Uppal metro station, gate 2" value={form.pickup_point} onChange={e => set('pickup_point', e.target.value)} />
+          <span style={label}>Drop point</span>
+          <input style={inp} maxLength={POINT_MAX} placeholder="e.g. GAR tower, main gate" value={form.drop_point} onChange={e => set('drop_point', e.target.value)} />
+        </div>
 
         <span style={label}>Route via (optional)</span>
         <input style={{ ...inp, marginBottom: 14 }} placeholder="Uppal → Nagole → LB Nagar → Kokapet" value={form.route_description} onChange={e => set('route_description', e.target.value)} />
