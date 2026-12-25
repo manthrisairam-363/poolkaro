@@ -110,8 +110,8 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       const f = Number(fare)
       if (!f || f <= 0) { setError('Enter the usual fare you charge per seat (₹)'); return }
       if (f > 2000) { setError('That fare looks too high — enter the per-seat fare in ₹'); return }
-      if (sameSpot(homePin, officePin)) { setError(SAME_SPOT_MSG.replace('pickup and drop', 'home and office')); return }
     }
+    if (sameSpot(homePin, officePin)) { setError(SAME_SPOT_MSG.replace('pickup and drop', 'home and office')); return }
     setSaving(true)
     const row = {
       user_id: user.id,
@@ -122,11 +122,11 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       usual_fare: isCarOwner ? Number(fare) : null,
       auto_post: isCarOwner ? autoPost : true, is_active: true, updated_at: new Date().toISOString(),
       // Copied onto every auto-posted ride (24_pickup_points.sql). Only owners set them.
-      ...(isCarOwner ? {
-        home_point: homePoint.trim() || null, office_point: officePoint.trim() || null,
-        home_lat: homePin?.lat ?? null, home_lng: homePin?.lng ?? null,
-        office_lat: officePin?.lat ?? null, office_lng: officePin?.lng ?? null,
-      } : {}),
+      // Owners: copied onto every auto-posted ride. Riders: private — only used on their own phone to
+      // show how far each ride's pickup is from them (and visible to admins, like the rest of the commute).
+      home_point: homePoint.trim() || null, office_point: officePoint.trim() || null,
+      home_lat: homePin?.lat ?? null, home_lng: homePin?.lng ?? null,
+      office_lat: officePin?.lat ?? null, office_lng: officePin?.lng ?? null,
     }
     // If the database is a step behind (24/25 not run), the commute is still saved, without points/pins.
     const { error: err } = await writeWithFallback(r => supabase.from('commute_schedules').upsert(r, { onConflict: 'user_id' }), row)
@@ -242,6 +242,21 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
               </div>
             </div>
           </>
+        )}
+
+        {!isCarOwner && (
+          <div style={{ marginTop: 18 }}>
+            <label style={{ ...fieldLabel, margin: '0 0 4px' }}>📍 Pin your home & office (optional)</label>
+            <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>
+              We show how far each ride's pickup is from you and list the closest first. Your pins are never shown to other users.
+            </div>
+            <PointField dark label="Home" placeholder="e.g. your street or apartment" pickerTitle="Your home"
+              value={homePoint} onText={setHomePoint} areaHint={home?.label} city={profile?.city}
+              pin={homePin} onPin={setHomePin} otherPin={officePin} otherLabel="office" />
+            <PointField dark label="Office" placeholder="e.g. your office building or gate" pickerTitle="Your office"
+              value={officePoint} onText={setOfficePoint} areaHint={office?.label} city={profile?.city}
+              pin={officePin} onPin={setOfficePin} otherPin={homePin} otherLabel="home" />
+          </div>
         )}
 
         <button onClick={save} disabled={saving} style={{
