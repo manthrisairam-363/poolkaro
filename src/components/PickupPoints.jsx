@@ -46,6 +46,46 @@ export function pointsText(r) {
   return line('Pickup point', r.pickup_point, r.pickup_lat, r.pickup_lng) + line('Drop point', r.drop_point, r.drop_lat, r.drop_lng)
 }
 
+// ── How far a ride's pickup and drop are from MY saved commute pins ──
+// Straight-line ("as the crow flies") distances, worked out on the phone — no map service, no cost.
+// Morning (to office) rides: pickup vs my home, drop vs my office; evening (to home) the other way.
+// Returns null when either side lacks pins.
+export function rideDistances(ride, commute) {
+  if (!ride || !commute) return null
+  const home = hasPin(commute.home_lat, commute.home_lng) ? { lat: commute.home_lat, lng: commute.home_lng } : null
+  const office = hasPin(commute.office_lat, commute.office_lng) ? { lat: commute.office_lat, lng: commute.office_lng } : null
+  const pick = hasPin(ride.pickup_lat, ride.pickup_lng) ? { lat: ride.pickup_lat, lng: ride.pickup_lng } : null
+  const drop = hasPin(ride.drop_lat, ride.drop_lng) ? { lat: ride.drop_lat, lng: ride.drop_lng } : null
+  if (!pick && !drop) return null
+  const orient = (startName, start, endName, end) => ({
+    pickupM: pick && start ? distanceM(pick, start) : null, pickupFrom: startName,
+    dropM: drop && end ? distanceM(drop, end) : null, dropTo: endName,
+  })
+  const morning = orient('home', home, 'office', office), evening = orient('office', office, 'home', home)
+  let d
+  if (ride.ride_type === 'to_home') d = evening
+  else if (ride.ride_type === 'to_office') d = morning
+  else d = ((morning.pickupM ?? 1e9) + (morning.dropM ?? 1e9)) <= ((evening.pickupM ?? 1e9) + (evening.dropM ?? 1e9)) ? morning : evening
+  return d.pickupM == null && d.dropM == null ? null : d
+}
+// Pickup this close to my start pin counts as "on my route" and is listed first.
+export const NEAR_PICKUP_M = 3000
+export const fmtDistance = (m) => (m < 1000 ? `${Math.max(50, Math.round(m / 50) * 50)} m` : `${(m / 1000).toFixed(m < 10000 ? 1 : 0)} km`)
+
+export function DistanceLine({ dist, style }) {
+  if (!dist) return null
+  const parts = []
+  if (dist.pickupM != null && dist.pickupM <= 25000) parts.push(`Pickup ~${fmtDistance(dist.pickupM)} from your ${dist.pickupFrom}`)
+  if (dist.dropM != null && dist.dropM <= 25000) parts.push(`drop ~${fmtDistance(dist.dropM)} from your ${dist.dropTo}`)
+  if (!parts.length) return null
+  const near = dist.pickupM != null && dist.pickupM <= NEAR_PICKUP_M
+  return (
+    <div style={{ fontSize: 11.5, fontWeight: 600, color: near ? '#15803d' : '#64748b', marginTop: 2, marginBottom: 6, ...style }}>
+      📍 {parts.join(' · ')}
+    </div>
+  )
+}
+
 // ── Saving while the database may be one step behind the app ──
 const PIN_KEYS = ['pickup_lat', 'pickup_lng', 'drop_lat', 'drop_lng', 'home_lat', 'home_lng', 'office_lat', 'office_lng']
 const NAME_KEYS = ['pickup_point', 'drop_point', 'home_point', 'office_point']
