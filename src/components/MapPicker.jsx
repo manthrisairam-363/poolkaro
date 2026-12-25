@@ -40,6 +40,35 @@ async function geocode(text, city, near) {
   } catch { return [] }
 }
 
+// Short, readable name for a pinned spot, e.g. "Road No 1, Prashanth Nagar" — street/place and
+// locality, no city or PIN code (the ride already shows the area and city). Empty string if unknown.
+const joinShort = (...parts) => {
+  const seen = new Set(), out = []
+  for (const p of parts) { const t = (p || '').trim(); if (t && !seen.has(t.toLowerCase())) { seen.add(t.toLowerCase()); out.push(t) } }
+  return out.slice(0, 2).join(', ').slice(0, 80)
+}
+async function reverseName(lat, lng) {
+  try {
+    if (GEOAPIFY_KEY) {
+      const p = new URLSearchParams({ lat: String(lat), lon: String(lng), format: 'json', apiKey: GEOAPIFY_KEY })
+      const r = await fetch(`https://api.geoapify.com/v1/geocode/reverse?${p}`)
+      if (!r.ok) return ''
+      const x = (await r.json()).results?.[0]
+      if (!x) return ''
+      const place = x.name || (x.housenumber && x.street ? `${x.housenumber} ${x.street}` : x.street)
+      return joinShort(place, x.suburb || x.district || x.neighbourhood, place ? '' : x.address_line1)
+    }
+    const wait = 1100 - (Date.now() - lastNominatim)
+    if (wait > 0) await new Promise(r => setTimeout(r, wait))
+    lastNominatim = Date.now()
+    const p = new URLSearchParams({ lat: String(lat), lon: String(lng), format: 'jsonv2', zoom: '18', addressdetails: '1' })
+    const r = await fetch(`https://nominatim.openstreetmap.org/reverse?${p}`, { headers: { Accept: 'application/json' } })
+    if (!r.ok) return ''
+    const x = await r.json(), a = x.address || {}
+    return joinShort(x.name || a.amenity || a.building || a.road, a.neighbourhood || a.suburb || a.quarter || a.city_district)
+  } catch { return '' }
+}
+
 // Free fallback search (OpenStreetMap). Rules: max 1 request a second, no search-as-you-type —
 // we only search when the user taps Search.
 let lastNominatim = 0
@@ -69,6 +98,15 @@ export default function MapPicker({ title = 'Set the exact spot', initial, areaH
   const [query, setQuery] = useState('')
   const [results, setResults] = useState([])
   const [searching, setSearching] = useState(false)
+  const [confirming, setConfirming] = useState(false)
+
+  // Confirm: also look up a readable name for the spot (at most 4 s — never block the pin on it).
+  async function confirm() {
+    if (!center || confirming) return
+    setConfirming(true)
+    const label = await Promise.race([reverseName(center.lat, center.lng), new Promise(r => setTimeout(() => r(''), 4000))])
+    onConfirm({ ...center, label })
+  }
 
   useEffect(() => {
     const start = initial?.lat != null ? [initial.lat, initial.lng] : (CITY_CENTER[city] || CITY_CENTER.Hyderabad)
@@ -200,9 +238,9 @@ export default function MapPicker({ title = 'Set the exact spot', initial, areaH
           style={{ ...btn, width: '100%', background: '#eff6ff', color: '#1d4ed8', marginBottom: 8, opacity: locating ? 0.6 : 1 }}>
           {locating ? 'Finding you…' : '🎯 Use my current location'}
         </button>
-        <button onClick={() => center && onConfirm(center)} disabled={!center}
-          style={{ ...btn, width: '100%', background: '#facc15', color: '#111' }}>
-          ✅ Confirm this spot
+        <button onClick={confirm} disabled={!center || confirming}
+          style={{ ...btn, width: '100%', background: '#facc15', color: '#111', opacity: confirming ? 0.7 : 1 }}>
+          {confirming ? 'Saving the spot…' : '✅ Confirm this spot'}
         </button>
       </div>
     </div>
