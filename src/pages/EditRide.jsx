@@ -4,7 +4,9 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
 import LocationInput from '../components/LocationInput'
 import { findRideConflicts, conflictMessage } from '../lib/rideConflict'
-import { POINT_MAX, withoutPoints, isMissingPointColumn } from '../components/PickupPoints'
+import { PointField, writeWithFallback, sameSpot, SAME_SPOT_MSG } from '../components/PickupPoints'
+
+const pinOf = (f, end) => (f[`${end}_lat`] != null ? { lat: f[`${end}_lat`], lng: f[`${end}_lng`] } : null)
 
 const inp = {
   width: '100%', padding: '11px 14px',
@@ -36,10 +38,12 @@ export default function EditRide() {
     route_description: '',
     pickup_point: '',
     drop_point: '',
+    pickup_lat: null, pickup_lng: null, drop_lat: null, drop_lng: null,
     fare: '',
     seats_available: '',
   })
 
+  const setPin = (end, p) => setForm(f => ({ ...f, [`${end}_lat`]: p ? p.lat : null, [`${end}_lng`]: p ? p.lng : null }))
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
 
   useEffect(() => { fetchRide() }, [id])
@@ -75,6 +79,8 @@ export default function EditRide() {
       route_description: rideData.route_description || '',
       pickup_point: rideData.pickup_point || '',
       drop_point: rideData.drop_point || '',
+      pickup_lat: rideData.pickup_lat ?? null, pickup_lng: rideData.pickup_lng ?? null,
+      drop_lat: rideData.drop_lat ?? null, drop_lng: rideData.drop_lng ?? null,
       fare: String(rideData.fare),
       seats_available: String(totalSeats),   // form holds TOTAL seats offered
     })
@@ -160,13 +166,19 @@ export default function EditRide() {
     // Exact pickup/drop points can be changed at any time too: owners often add them once someone
     // has booked. Booked riders are told below.
     const newPickup = form.pickup_point.trim() || null, newDrop = form.drop_point.trim() || null
-    const pointsChanged = newPickup !== (ride?.pickup_point || null) || newDrop !== (ride?.drop_point || null)
+    if (sameSpot(pinOf(form, 'pickup'), pinOf(form, 'drop'))) { setError(SAME_SPOT_MSG); setSaving(false); return }
+    const pinMoved = (end) => (form[`${end}_lat`] ?? null) !== (ride?.[`${end}_lat`] ?? null) || (form[`${end}_lng`] ?? null) !== (ride?.[`${end}_lng`] ?? null)
+    const pickupChanged = newPickup !== (ride?.pickup_point || null) || pinMoved('pickup')
+    const dropChanged = newDrop !== (ride?.drop_point || null) || pinMoved('drop')
+    const pointsChanged = pickupChanged || dropChanged
     const updates = {
       ride_time: form.ride_time,
       seats_total: newTotal,
       seats_available: openSeats,
       pickup_point: newPickup,
       drop_point: newDrop,
+      pickup_lat: form.pickup_lat, pickup_lng: form.pickup_lng,
+      drop_lat: form.drop_lat, drop_lng: form.drop_lng,
     }
     // Only recompute status for a live ride — never revive a cancelled or
     // completed one by editing it.
@@ -186,10 +198,8 @@ export default function EditRide() {
       })
     }
 
-    let { error: err } = await supabase
-      .from('rides').update(updates).eq('id', id)
-    // Database not updated yet (24_pickup_points.sql not run): save everything else.
-    if (isMissingPointColumn(err)) ({ error: err } = await supabase.from('rides').update(withoutPoints(updates)).eq('id', id))
+    // If the database is a step behind (24/25 not run), everything else is still saved.
+    const { error: err } = await writeWithFallback(u => supabase.from('rides').update(u).eq('id', id), updates)
 
     if (err) { setError(err.message); setSaving(false); return }
 
@@ -200,9 +210,9 @@ export default function EditRide() {
 
       const what = [
         timeChanged && `time changed to ${form.ride_time}`,
-        pointsChanged && newPickup && `pickup point: ${newPickup}`,
-        pointsChanged && newDrop && `drop point: ${newDrop}`,
-        pointsChanged && !newPickup && !newDrop && 'pickup/drop point removed',
+        pickupChanged && (newPickup || form.pickup_lat != null) && `pickup point: ${newPickup || 'new spot pinned on map'}`,
+        dropChanged && (newDrop || form.drop_lat != null) && `drop point: ${newDrop || 'new spot pinned on map'}`,
+        pointsChanged && !newPickup && !newDrop && form.pickup_lat == null && form.drop_lat == null && 'pickup/drop point removed',
       ].filter(Boolean).join(' · ')
       if (bookings?.length > 0) {
         const notifications = bookings.map(b => ({
@@ -334,10 +344,12 @@ export default function EditRide() {
             <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>
               A landmark riders can find.{hasBookings ? ' Booked riders are notified if you change these.' : ''}
             </div>
-            <span style={label}>Pickup point</span>
-            <input style={{ ...inp, marginBottom: 10 }} maxLength={POINT_MAX} placeholder="e.g. Uppal metro station, gate 2" value={form.pickup_point} onChange={e => set('pickup_point', e.target.value)} />
-            <span style={label}>Drop point</span>
-            <input style={inp} maxLength={POINT_MAX} placeholder="e.g. GAR tower, main gate" value={form.drop_point} onChange={e => set('drop_point', e.target.value)} />
+            <PointField label="Pickup point" placeholder="e.g. Uppal metro station, gate 2" pickerTitle="Exact pickup spot"
+              value={form.pickup_point} onText={v => set('pickup_point', v)} areaHint={form.from_location} city={ride?.city}
+              pin={pinOf(form, 'pickup')} onPin={p => setPin('pickup', p)} otherPin={pinOf(form, 'drop')} otherLabel="drop point" />
+            <PointField label="Drop point" placeholder="e.g. GAR tower, main gate" pickerTitle="Exact drop spot"
+              value={form.drop_point} onText={v => set('drop_point', v)} areaHint={form.to_location} city={ride?.city}
+              pin={pinOf(form, 'drop')} onPin={p => setPin('drop', p)} otherPin={pinOf(form, 'pickup')} otherLabel="pickup point" />
           </div>
 
           {/* Seats — always editable (can't go below already-booked seats) */}
