@@ -6,7 +6,10 @@ import { useAuth } from '../lib/AuthContext'
 import BottomNav from '../components/BottomNav'
 import LocationInput from '../components/LocationInput'
 import { findRideConflicts, conflictMessage, fmtDate } from '../lib/rideConflict'
-import PickupPoints, { pointsText, POINT_MAX, withoutPoints, isMissingPointColumn } from '../components/PickupPoints'
+import { pointsText, PointField, writeWithFallback, sameSpot, SAME_SPOT_MSG } from '../components/PickupPoints'
+
+// Exact pins live in the form as pickup_lat/pickup_lng and drop_lat/drop_lng (null = no pin).
+const pinOf = (f, end) => (f[`${end}_lat`] != null ? { lat: f[`${end}_lat`], lng: f[`${end}_lng`] } : null)
 
 const inp = { width: '100%', padding: '11px 14px', border: '1.5px solid #e5e7eb', borderRadius: 10, fontSize: 14, background: '#fafafa', fontFamily: 'inherit', boxSizing: 'border-box' }
 const label = { fontSize: 12, fontWeight: 600, color: '#555', marginBottom: 5, display: 'block' }
@@ -22,6 +25,7 @@ export default function PostRide() {
     ride_type: 'to_office', ride_date: today, ride_time: '',
     from_location: '', to_location: '', route_description: '',
     pickup_point: '', drop_point: '',
+    pickup_lat: null, pickup_lng: null, drop_lat: null, drop_lng: null,
     fare: '', seats_available: '2', recurring: 'once',
   })
   const [loading, setLoading] = useState(false)
@@ -52,6 +56,8 @@ export default function PostRide() {
       route_description: lastRide.route_description || '',
       pickup_point: lastRide.pickup_point || '',
       drop_point: lastRide.drop_point || '',
+      pickup_lat: lastRide.pickup_lat ?? null, pickup_lng: lastRide.pickup_lng ?? null,
+      drop_lat: lastRide.drop_lat ?? null, drop_lng: lastRide.drop_lng ?? null,
       fare: lastRide.fare ? String(lastRide.fare) : '',
       ride_type: lastRide.ride_type || f.ride_type,
     }))
@@ -68,6 +74,7 @@ export default function PostRide() {
   const fareRef = useRef(null)
 
   // Clear a field's error as soon as the user fills it
+  const setPin = (end, p) => setForm(f => ({ ...f, [`${end}_lat`]: p ? p.lat : null, [`${end}_lng`]: p ? p.lng : null }))
   const set = (k, v) => {
     setForm(f => ({ ...f, [k]: v }))
     if (v) setFieldErrors(e => (e[k] ? { ...e, [k]: false } : e))
@@ -129,6 +136,7 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}${p
     const fareNum = Number(form.fare)
     if (fareNum < 10) { setError('Minimum fare is ₹10'); setFieldErrors({ fare: true }); focusField(fareRef); return }
     if (fareNum > 500) { setError('Maximum fare is ₹500 per seat'); setFieldErrors({ fare: true }); focusField(fareRef); return }
+    if (sameSpot(pinOf(form, 'pickup'), pinOf(form, 'drop'))) { setError(SAME_SPOT_MSG); return }
     if (form.ride_date < today) { setError('Cannot post rides for past dates'); return }
     // If the ride is TODAY, the time must still be in the future. Compare in IST.
     if (form.ride_date === today && form.ride_time) {
@@ -245,6 +253,8 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}${p
       route_description: form.route_description || null,
       pickup_point: form.pickup_point.trim() || null,
       drop_point: form.drop_point.trim() || null,
+      pickup_lat: form.pickup_lat, pickup_lng: form.pickup_lng,
+      drop_lat: form.drop_lat, drop_lng: form.drop_lng,
       fare: Number(form.fare), seats_available: Number(form.seats_available),
       seats_total: Number(form.seats_available),
       vehicle_model: profile.vehicle_model, vehicle_number: profile.vehicle_number,
@@ -252,9 +262,8 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}${p
       city: profile?.city || 'Hyderabad',
     }
     const rideObjects = dates.map(date => ({ ...rideBase, ride_date: date }))
-    let { data: insertedRides, error: err } = await supabase.from('rides').insert(rideObjects).select('id, ride_code')
-    // Database not updated yet (24_pickup_points.sql not run): post the ride without the points rather than fail.
-    if (isMissingPointColumn(err)) ({ data: insertedRides, error: err } = await supabase.from('rides').insert(rideObjects.map(withoutPoints)).select('id, ride_code'))
+    // If the database is a step behind (24/25 not run), the ride is still posted, just without points/pins.
+    const { data: insertedRides, error: err } = await writeWithFallback(objs => supabase.from('rides').insert(objs).select('id, ride_code'), rideObjects)
     setLoading(false)
     if (err) { setError(err.message); return }
     const ridesPosted = dates.length
@@ -371,9 +380,8 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}${p
               const temp = form.from_location
               set('from_location', form.to_location)
               set('to_location', temp)
-              const tp = form.pickup_point
-              set('pickup_point', form.drop_point)
-              set('drop_point', tp)
+              setForm(f => ({ ...f, pickup_point: f.drop_point, drop_point: f.pickup_point,
+                pickup_lat: f.drop_lat, pickup_lng: f.drop_lng, drop_lat: f.pickup_lat, drop_lng: f.pickup_lng }))
             }}
             style={{
               width: 36, height: 36, borderRadius: '50%',
@@ -392,11 +400,13 @@ ${form.route_description ? `🛣️ Route: ${form.route_description}\n` : ''}${p
         {/* Exact points — optional, but riders can't find you from an area name alone */}
         <div style={{ background: '#f8fafc', border: '1.5px dashed #cbd5e1', borderRadius: 12, padding: 12, marginBottom: 14 }}>
           <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 2 }}>📌 Exact pickup & drop points (optional)</div>
-          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>A landmark riders can find, e.g. "Uppal metro station, gate 2". Shown on your ride with a map link.</div>
-          <span style={label}>Pickup point</span>
-          <input style={{ ...inp, marginBottom: 10 }} maxLength={POINT_MAX} placeholder="e.g. Uppal metro station, gate 2" value={form.pickup_point} onChange={e => set('pickup_point', e.target.value)} />
-          <span style={label}>Drop point</span>
-          <input style={inp} maxLength={POINT_MAX} placeholder="e.g. GAR tower, main gate" value={form.drop_point} onChange={e => set('drop_point', e.target.value)} />
+          <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>A landmark riders can find, plus the exact spot on the map. Riders get a map link that opens right there.</div>
+          <PointField label="Pickup point" placeholder="e.g. Uppal metro station, gate 2" pickerTitle="Exact pickup spot"
+            value={form.pickup_point} onText={v => set('pickup_point', v)} areaHint={form.from_location} city={profile?.city}
+            pin={pinOf(form, 'pickup')} onPin={p => setPin('pickup', p)} otherPin={pinOf(form, 'drop')} otherLabel="drop point" />
+          <PointField label="Drop point" placeholder="e.g. GAR tower, main gate" pickerTitle="Exact drop spot"
+            value={form.drop_point} onText={v => set('drop_point', v)} areaHint={form.to_location} city={profile?.city}
+            pin={pinOf(form, 'drop')} onPin={p => setPin('drop', p)} otherPin={pinOf(form, 'pickup')} otherLabel="pickup point" />
         </div>
 
         <span style={label}>Route via (optional)</span>
