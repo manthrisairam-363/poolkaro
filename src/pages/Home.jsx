@@ -11,6 +11,7 @@ import BottomNav from '../components/BottomNav'
 import WhatsAppChannel from '../components/WhatsAppChannel'
 import { enablePush, getPushState } from '../lib/pushNotifications'
 import { getSuggestions, resolveArea } from '../lib/cities'
+import PickupPoints, { pointsText } from '../components/PickupPoints'
 
 // ── Route ranking without maps ──
 // Every area in src/lib/cities.js carries a zone (Uppal → East, Kokapet → IT
@@ -791,6 +792,7 @@ export default function Home() {
                         <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>{sheetRide.to_location}</div>
                       </div>
                     </div>
+                    <PickupPoints ride={sheetRide} />
                     {sheetRide.route_description && (
                       <div style={{ background: '#f0f9ff', borderRadius: 10, padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
                         <span style={{ fontSize: 13 }}>🛣️</span>
@@ -907,6 +909,8 @@ function CompactRideCard({ ride, onTap, getCompanyFromEmail, myStatus, myBooking
         <span style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' }}>{ride.to_location}</span>
         <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#f59e0b', flexShrink: 0 }} />
       </div>
+      {/* Exact pickup/drop: a hint on the list, the full version with map links once booked */}
+      {myStatus === 'booked' ? <PickupPoints ride={ride} style={{ marginTop: -2, marginBottom: 8 }} /> : <PickupPoints ride={ride} compact style={{ marginTop: -4, marginBottom: 8, paddingLeft: 2 }} />}
 
       {/* Time + car — the details users said were missing */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 14, fontSize: 12, color: '#475569', flexWrap: 'wrap' }}>
@@ -991,7 +995,7 @@ function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause, onChan
 
 📍 From: ${ride.from_location}
 📍 To: ${ride.to_location}
-${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}💰 Fare: ₹${ride.fare} per seat
+${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}${pointsText(ride)}💰 Fare: ₹${ride.fare} per seat
 💺 Seats Available: ${ride.seats_available}
 
 🔗 Book this ride: ${link}`
@@ -1032,6 +1036,7 @@ ${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}�
           <div style={{ fontSize: 10, color: '#94a3b8' }}>per seat</div>
         </div>
       </div>
+      <PickupPoints ride={ride} />
       {/* Meta */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap' }}>
         <span style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '4px 10px', fontSize: 11, color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>🕐 {formatTime(ride.ride_time)}</span>
