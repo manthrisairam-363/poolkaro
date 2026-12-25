@@ -2,7 +2,7 @@ import { useState, useEffect } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
 import { getZones, cityKeyFor, resolveArea } from '../lib/cities'
-import { POINT_MAX, withoutPoints, isMissingPointColumn } from './PickupPoints'
+import { PointField, writeWithFallback, sameSpot, SAME_SPOT_MSG } from './PickupPoints'
 
 const slug = s => (s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 const DAYS = [['Mon', 1], ['Tue', 2], ['Wed', 3], ['Thu', 4], ['Fri', 5], ['Sat', 6], ['Sun', 7]]
@@ -76,6 +76,8 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
   const [autoPost, setAutoPost] = useState(true)
   const [homePoint, setHomePoint] = useState('')      // exact pickup point near home (owners)
   const [officePoint, setOfficePoint] = useState('')  // exact point near office (owners)
+  const [homePin, setHomePin] = useState(null)        // { lat, lng } picked on the map
+  const [officePin, setOfficePin] = useState(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
@@ -92,6 +94,8 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       if (data.usual_fare) setFare(String(data.usual_fare))
       if (typeof data.auto_post === 'boolean') setAutoPost(data.auto_post)
       setHomePoint(data.home_point || ''); setOfficePoint(data.office_point || '')
+      setHomePin(data.home_lat != null ? { lat: data.home_lat, lng: data.home_lng } : null)
+      setOfficePin(data.office_lat != null ? { lat: data.office_lat, lng: data.office_lng } : null)
     })
   }, [user?.id])
 
@@ -106,6 +110,7 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       const f = Number(fare)
       if (!f || f <= 0) { setError('Enter the usual fare you charge per seat (₹)'); return }
       if (f > 2000) { setError('That fare looks too high — enter the per-seat fare in ₹'); return }
+      if (sameSpot(homePin, officePin)) { setError(SAME_SPOT_MSG.replace('pickup and drop', 'home and office')); return }
     }
     setSaving(true)
     const row = {
@@ -117,11 +122,14 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       usual_fare: isCarOwner ? Number(fare) : null,
       auto_post: isCarOwner ? autoPost : true, is_active: true, updated_at: new Date().toISOString(),
       // Copied onto every auto-posted ride (24_pickup_points.sql). Only owners set them.
-      ...(isCarOwner ? { home_point: homePoint.trim() || null, office_point: officePoint.trim() || null } : {}),
+      ...(isCarOwner ? {
+        home_point: homePoint.trim() || null, office_point: officePoint.trim() || null,
+        home_lat: homePin?.lat ?? null, home_lng: homePin?.lng ?? null,
+        office_lat: officePin?.lat ?? null, office_lng: officePin?.lng ?? null,
+      } : {}),
     }
-    let { error: err } = await supabase.from('commute_schedules').upsert(row, { onConflict: 'user_id' })
-    // Database not updated yet: save the commute without the points rather than fail.
-    if (isMissingPointColumn(err)) ({ error: err } = await supabase.from('commute_schedules').upsert(withoutPoints(row), { onConflict: 'user_id' }))
+    // If the database is a step behind (24/25 not run), the commute is still saved, without points/pins.
+    const { error: err } = await writeWithFallback(r => supabase.from('commute_schedules').upsert(r, { onConflict: 'user_id' }), row)
     if (err) { setError(err.message); setSaving(false); return }
     await supabase.from('profiles').update({ commute_setup_done: true }).eq('id', user.id)
     // If a car owner turned auto-post OFF, remove their upcoming unbooked auto rides.
@@ -213,12 +221,14 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
 
             <label style={{ ...fieldLabel, margin: '16px 0 4px' }}>📌 Exact pickup points (optional)</label>
             <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>
-              A landmark riders can find. Added to every ride we post for you, with a map link.
+              A landmark riders can find, plus the exact spot on the map. Added to every ride we post for you.
             </div>
-            <input maxLength={POINT_MAX} placeholder="Near home, e.g. Uppal metro station, gate 2" value={homePoint}
-              onChange={e => setHomePoint(e.target.value)} style={{ ...{ width: '100%', padding: '12px 14px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }, marginBottom: 8 }} />
-            <input maxLength={POINT_MAX} placeholder="Near office, e.g. GAR tower, main gate" value={officePoint}
-              onChange={e => setOfficePoint(e.target.value)} style={{ width: '100%', padding: '12px 14px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+            <PointField dark label="Near home" placeholder="e.g. Uppal metro station, gate 2" pickerTitle="Exact spot near home"
+              value={homePoint} onText={setHomePoint} areaHint={home?.label} city={profile?.city}
+              pin={homePin} onPin={setHomePin} otherPin={officePin} otherLabel="office point" />
+            <PointField dark label="Near office" placeholder="e.g. GAR tower, main gate" pickerTitle="Exact spot near office"
+              value={officePoint} onText={setOfficePoint} areaHint={office?.label} city={profile?.city}
+              pin={officePin} onPin={setOfficePin} otherPin={homePin} otherLabel="home point" />
 
             <div onClick={() => setAutoPost(a => !a)} style={{ marginTop: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#222', border: '1.5px solid #333', borderRadius: 12, padding: '12px 14px', cursor: 'pointer' }}>
               <div style={{ paddingRight: 12 }}>
