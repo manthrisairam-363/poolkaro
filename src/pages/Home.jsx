@@ -18,6 +18,15 @@ import { getSuggestions, resolveArea } from '../lib/cities'
 // text from/to is resolved to an area via resolveArea(); then the rider's
 // saved commute is compared on both ends: same area > same zone > nothing.
 const toMin = (t) => { const [h, m] = String(t || '').split(':'); return h ? (+h) * 60 + (+m || 0) : null }
+// Minutes since a ride's start time, in IST. Negative = it has not left yet; other days = not left.
+function minutesSinceDeparture(r) {
+  if (!r?.ride_time) return -1
+  const ist = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+  if (r.ride_date !== ist.toISOString().split('T')[0]) return -1
+  const [h, m] = String(r.ride_time).split(':')
+  return ist.getUTCHours() * 60 + ist.getUTCMinutes() - (parseInt(h) * 60 + parseInt(m))
+}
+
 function endScore(city, myLabel, myZone, rideText) {
   if (!myLabel) return 0
   const ride = resolveArea(city, rideText)
@@ -107,8 +116,16 @@ export default function Home() {
   const [filterTo, setFilterTo] = useState('')
   const [filterDate, setFilterDate] = useState('all')
   const [filterTime, setFilterTime] = useState('all')
-  const [selectedDate, setSelectedDate] = useState(() => new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().split('T')[0])
-  const didAutoDate = useRef(false)
+  // The day the user picked on the date strip is remembered for this app session, so anything that
+  // redraws or reloads the screen (approving a request, an app update) comes back to the SAME day
+  // instead of jumping to Today.
+  const [selectedDate, setSelectedDateRaw] = useState(() => {
+    const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().split('T')[0]
+    try { const saved = sessionStorage.getItem('ck_home_day'); if (saved && saved >= todayIST) return saved } catch (_) {}
+    return todayIST
+  })
+  const setSelectedDate = (iso) => { setSelectedDateRaw(iso); try { sessionStorage.setItem('ck_home_day', iso) } catch (_) {} }
+  const didAutoDate = useRef((() => { try { return !!sessionStorage.getItem('ck_home_day') } catch (_) { return false } })())
   // On first load, if the default day (today) has no rides — common on
   // weekends when the commute engine doesn't post — jump to the soonest day
   // in the next 7 that actually has rides, so we never open on a blank day.
@@ -181,6 +198,9 @@ export default function Home() {
   //    Everyone else can't book it, so it's hidden.
   function visibleToMe(r) {
     const mine = r.driver_id === user?.id
+    // A ride that has already left stays on Home for 1 hour for the owner and its riders (they are
+    // on the road: they still need the card, the rider list and chat). Others lose it after 10 min.
+    if (!mine && !bookedRideIds.has(r.id) && !requestedRideIds.has(r.id) && minutesSinceDeparture(r) > 10) return false
     if (r.paused && !mine) return false
     if (r.status === 'full' && !mine && !bookedRideIds.has(r.id) && !requestedRideIds.has(r.id)) return false
     return true
@@ -190,7 +210,7 @@ export default function Home() {
     if (!confirm('Withdraw your request?\n\nThe seat is released and nothing was charged.')) return
     const { data, error } = await supabase.rpc('cancel_pending_request', { p_booking_id: bookingId })
     if (error || !data?.success) { alert(data?.error || 'Could not withdraw. Please try again.'); return }
-    await fetchMyBookings(); await fetchRides()
+    await fetchMyBookings(); await fetchRides({ silent: true })
   }
 
   const hasActiveFilters = filterFrom || filterTo || filterDate !== 'all' || filterTime !== 'all'
@@ -218,7 +238,7 @@ export default function Home() {
 
     const channel = supabase
       .channel('rides-changes')
-      .on('postgres_changes', { event: '*', schema: 'public', table: 'rides' }, () => fetchRides())
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'rides' }, () => fetchRides({ silent: true }))
       .subscribe()
 
     return () => supabase.removeChannel(channel)
@@ -285,8 +305,10 @@ export default function Home() {
     fetchRequests()
   }
 
-  async function fetchRides() {
-    setLoading(true)
+  // silent = refresh the list in place. Without it the whole list is replaced by the loading
+  // spinner, which throws the user back to the top of the page.
+  async function fetchRides({ silent = false } = {}) {
+    if (!silent) setLoading(true)
 
     // Use IST date (UTC+5:30) not UTC date — critical for India
     const now = new Date()
@@ -318,8 +340,9 @@ export default function Home() {
         if (!ride.ride_time) return true
         const [h, m] = ride.ride_time.split(':')
         const rideMinutes = parseInt(h) * 60 + parseInt(m)
-        // Show if ride departs in future OR within last 60 min
-        return rideMinutes >= (nowMinutes - 10)
+        // Keep rides that left up to 60 minutes ago. visibleToMe() then shows those only to the
+        // people ON the ride (owner + riders); everyone else stops seeing a ride 10 minutes after it leaves.
+        return rideMinutes >= (nowMinutes - 60)
       })
       setRides(fresh)
     }
@@ -336,11 +359,11 @@ export default function Home() {
       if (!confirm('Someone has already booked this ride. Turn it off anyway? They will be refunded.')) return
       const { data, error } = await supabase.rpc('cancel_ride_by_driver', { p_ride_id: ride.id, p_driver_id: user.id })
       if (error || !data?.success) { alert('Could not update this ride. Please try again.'); return }
-      fetchRides(); return
+      fetchRides({ silent: true }); return
     }
     const { error } = await supabase.from('rides').update({ paused: !ride.paused }).eq('id', ride.id).eq('driver_id', user.id)
     if (error) { alert('Could not update this ride. Please try again.'); return }
-    fetchRides()
+    fetchRides({ silent: true })
   }
 
   const filtered = rides.filter(r => {
@@ -671,7 +694,7 @@ export default function Home() {
           <div>
             {/* MY RIDES shown at top — slightly bigger */}
             {filtered.filter(r => r.driver_id === user?.id).map(ride => (
-              <MyRideCard key={ride.id} ride={ride} navigate={navigate} getCompanyFromEmail={getCompanyFromEmail} onTogglePause={togglePause} />
+              <MyRideCard key={ride.id} ride={ride} navigate={navigate} getCompanyFromEmail={getCompanyFromEmail} onTogglePause={togglePause} onChanged={() => fetchRides({ silent: true })} />
             ))}
             {/* ALL OTHER RIDES — compact. Rides on the rider's commute come first,
                 then a divider, then everything else by time. */}
@@ -913,7 +936,7 @@ function CompactRideCard({ ride, onTap, getCompanyFromEmail, myStatus, myBooking
 }
 
 // ── MY RIDE CARD (driver's own posted ride — slightly bigger) ──
-function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause }) {
+function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause, onChanged }) {
   const seatsLeft = ride.seats_available || 0
   const [pendingReqs, setPendingReqs] = useState([])
   const [confirmedPax, setConfirmedPax] = useState([])
@@ -941,7 +964,11 @@ function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause }) {
     const { data, error } = await supabase.rpc('approve_booking', { p_booking_id: r.id, p_driver_id: ride.driver_id })
     setBusyReq(null)
     if (error || !data?.success) { alert(data?.error || error?.message || 'Could not approve'); return }
-    window.location.reload()   // seats + status shift — reload for a clean view
+    // Update this card in place and refresh the list quietly. (This used to reload the whole page,
+    // which threw the owner back to Today — painful with several requests to approve on another day.)
+    setPendingReqs(reqs => reqs.filter(x => x.id !== r.id))
+    setConfirmedPax(pax => [...pax, { ...r, status: 'confirmed' }])
+    onChanged?.()
   }
   async function declineReq(r) {
     if (!confirm(`Decline ${r.profiles?.full_name || 'this rider'}'s request?\n\nThe seat is released. No fee is charged.`)) return

@@ -26,6 +26,11 @@ import Subscription from './pages/Subscription'
 import Feedback from './pages/Feedback'
 import { usePushNotifications } from './lib/pushNotifications'
 import { useAppUpdate } from './lib/appUpdate'
+import ErrorBoundary from './components/ErrorBoundary'
+import { installErrorLogging } from './lib/errorLog'
+
+// Report crashes and failed actions from users' phones to Admin → Health.
+installErrorLogging()
 
 function Loader() {
   return (
@@ -289,9 +294,11 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <OfflineBanner />
-      <AppRoutes />
-    </AuthProvider>
+    <ErrorBoundary>
+      <AuthProvider>
+        <OfflineBanner />
+        <AppRoutes />
+      </AuthProvider>
+    </ErrorBoundary>
   )
 }
