@@ -4,6 +4,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
 import LocationInput from '../components/LocationInput'
 import { findRideConflicts, conflictMessage } from '../lib/rideConflict'
+import { POINT_MAX, withoutPoints, isMissingPointColumn } from '../components/PickupPoints'
 
 const inp = {
   width: '100%', padding: '11px 14px',
@@ -33,6 +34,8 @@ export default function EditRide() {
     from_location: '',
     to_location: '',
     route_description: '',
+    pickup_point: '',
+    drop_point: '',
     fare: '',
     seats_available: '',
   })
@@ -70,6 +73,8 @@ export default function EditRide() {
       from_location: rideData.from_location,
       to_location: rideData.to_location,
       route_description: rideData.route_description || '',
+      pickup_point: rideData.pickup_point || '',
+      drop_point: rideData.drop_point || '',
       fare: String(rideData.fare),
       seats_available: String(totalSeats),   // form holds TOTAL seats offered
     })
@@ -152,10 +157,16 @@ export default function EditRide() {
     }
 
     // Time and seats can always be changed — even with bookings.
+    // Exact pickup/drop points can be changed at any time too: owners often add them once someone
+    // has booked. Booked riders are told below.
+    const newPickup = form.pickup_point.trim() || null, newDrop = form.drop_point.trim() || null
+    const pointsChanged = newPickup !== (ride?.pickup_point || null) || newDrop !== (ride?.drop_point || null)
     const updates = {
       ride_time: form.ride_time,
       seats_total: newTotal,
       seats_available: openSeats,
+      pickup_point: newPickup,
+      drop_point: newDrop,
     }
     // Only recompute status for a live ride — never revive a cancelled or
     // completed one by editing it.
@@ -175,21 +186,29 @@ export default function EditRide() {
       })
     }
 
-    const { error: err } = await supabase
+    let { error: err } = await supabase
       .from('rides').update(updates).eq('id', id)
+    // Database not updated yet (24_pickup_points.sql not run): save everything else.
+    if (isMissingPointColumn(err)) ({ error: err } = await supabase.from('rides').update(withoutPoints(updates)).eq('id', id))
 
     if (err) { setError(err.message); setSaving(false); return }
 
     // Notify co-riders only about changes that actually affect them
-    if (bookingCount > 0 && timeChanged) {
+    if (bookingCount > 0 && (timeChanged || pointsChanged)) {
       const { data: bookings } = await supabase
         .from('bookings').select('rider_id').eq('ride_id', id).eq('status', 'confirmed')
 
+      const what = [
+        timeChanged && `time changed to ${form.ride_time}`,
+        pointsChanged && newPickup && `pickup point: ${newPickup}`,
+        pointsChanged && newDrop && `drop point: ${newDrop}`,
+        pointsChanged && !newPickup && !newDrop && 'pickup/drop point removed',
+      ].filter(Boolean).join(' · ')
       if (bookings?.length > 0) {
         const notifications = bookings.map(b => ({
           user_id: b.rider_id,
-          title: '🔔 Ride Updated',
-          message: `${ride.from_location} → ${ride.to_location} time changed to ${form.ride_time}`,
+          title: pointsChanged && !timeChanged ? '📌 Pickup point updated' : '🔔 Ride Updated',
+          message: `${ride.from_location} → ${ride.to_location}: ${what}`,
           type: 'booking',
           ride_id: id,
         }))
@@ -240,7 +259,7 @@ export default function EditRide() {
               ⚠️ {bookingCount} co-rider{bookingCount > 1 ? 's have' : ' has'} booked this ride
             </div>
             <div style={{ fontSize: 12, color: '#888', lineHeight: 1.6 }}>
-              Only <strong>ride time</strong> and <strong>seat count</strong> can be changed now. Co-rider{bookingCount > 1 ? 's' : ''} will be notified if the time changes. To change route, date or fare, cancel this ride and post a new one.
+              Only <strong>ride time</strong>, <strong>seat count</strong> and <strong>pickup/drop points</strong> can be changed now. Co-rider{bookingCount > 1 ? 's' : ''} will be notified if the time or points change. To change route, date or fare, cancel this ride and post a new one.
             </div>
           </div>
         )}
@@ -308,6 +327,18 @@ export default function EditRide() {
               </div>
             </>
           )}
+
+          {/* Exact points — editable even after bookings (riders are notified) */}
+          <div style={{ background: '#f8fafc', border: '1.5px dashed #cbd5e1', borderRadius: 12, padding: 12, marginBottom: 16 }}>
+            <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 2 }}>📌 Exact pickup & drop points (optional)</div>
+            <div style={{ fontSize: 11, color: '#64748b', marginBottom: 10 }}>
+              A landmark riders can find.{hasBookings ? ' Booked riders are notified if you change these.' : ''}
+            </div>
+            <span style={label}>Pickup point</span>
+            <input style={{ ...inp, marginBottom: 10 }} maxLength={POINT_MAX} placeholder="e.g. Uppal metro station, gate 2" value={form.pickup_point} onChange={e => set('pickup_point', e.target.value)} />
+            <span style={label}>Drop point</span>
+            <input style={inp} maxLength={POINT_MAX} placeholder="e.g. GAR tower, main gate" value={form.drop_point} onChange={e => set('drop_point', e.target.value)} />
+          </div>
 
           {/* Seats — always editable (can't go below already-booked seats) */}
           <div style={{ marginBottom: 16 }}>
