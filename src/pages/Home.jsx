@@ -121,7 +121,19 @@ export default function Home() {
   // redraws or reloads the screen (approving a request, an app update) comes back to the SAME day
   // instead of jumping to Today.
   const [selectedDate, setSelectedDateRaw] = useState(() => {
-    const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().split('T')[0]
+    const nowIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+    const todayIST = nowIST.toISOString().split('T')[0]
+    // Opened from the evening "rides on your route" message: ?day=2026-12-29, or ?day=next
+    // (= tomorrow when tapped in the afternoon/evening, today when tapped the next morning).
+    try {
+      const want = new URLSearchParams(window.location.search).get('day')
+      if (want) {
+        window.history.replaceState(window.history.state, '', window.location.pathname)
+        const tomorrowIST = new Date(nowIST.getTime() + 86400000).toISOString().split('T')[0]
+        const iso = want === 'next' ? (nowIST.getUTCHours() < 12 ? todayIST : tomorrowIST) : want
+        if (/^\d{4}-\d{2}-\d{2}$/.test(iso) && iso >= todayIST) { sessionStorage.setItem('ck_home_day', iso); return iso }
+      }
+    } catch (_) {}
     try { const saved = sessionStorage.getItem('ck_home_day'); if (saved && saved >= todayIST) return saved } catch (_) {}
     return todayIST
   })
