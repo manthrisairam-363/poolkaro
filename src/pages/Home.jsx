@@ -398,12 +398,14 @@ export default function Home() {
     }
     return true
   }).sort((a, b) => {
-    // 0) Rides whose pinned pickup is within 3 km of my pinned start, nearest first
+    // 0) Rides whose pinned pickup is within 3 km of my pinned start come first. Among those, by
+    //    departure time (sorting them by distance put a 3:30 pm ride above the 9:00 am one).
     const na = nearPickup(a), nb = nearPickup(b)
-    if (na != null || nb != null) {
-      if (na == null) return 1
-      if (nb == null) return -1
-      if (na !== nb) return na - nb
+    if ((na != null) !== (nb != null)) return na != null ? -1 : 1
+    if (na != null && nb != null) {
+      const t = String(a.ride_time || '').localeCompare(String(b.ride_time || ''))
+      if (t !== 0) return t
+      return na - nb
     }
     // 1) Rides on the rider's saved commute first (same area > same zone > none)
     const ca = commuteScore(myCommute, a, profile?.city), cb = commuteScore(myCommute, b, profile?.city)
