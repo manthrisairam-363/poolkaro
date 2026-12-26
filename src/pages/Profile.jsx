@@ -51,7 +51,7 @@ export default function Profile() {
   // Hyderabad for everyone and saving ANY edit moved Delhi, Pune... users to Hyderabad.
   const formFromProfile = () => ({
     full_name: profile?.full_name || '',
-    city: profile?.city || 'Hyderabad',
+    city: profile?.city || '',
     phone: profile?.phone || '',
     vehicle_model: profile?.vehicle_model || '',
     vehicle_number: profile?.vehicle_number || '',
@@ -83,6 +83,7 @@ export default function Profile() {
   })()
 
   async function saveProfile() {
+    if (!form.city) { alert('Please select your city'); return }
     const oldCity = profile?.city || 'Hyderabad'
     if (form.city !== oldCity && profile?.commute_setup_done) {
       const owner = form.role !== 'rider'
@@ -91,7 +92,7 @@ export default function Profile() {
     setLoading(true)
     const { error } = await supabase.from('profiles').update({
       full_name: form.full_name, phone: form.phone,
-      city: form.city || 'Hyderabad',
+      city: form.city,
       vehicle_model: form.vehicle_model || null,
       vehicle_number: form.vehicle_number?.toUpperCase() || null,
       upi_id: form.upi_id || null, role: form.role,
@@ -361,7 +362,8 @@ export default function Profile() {
                   <span style={lbl}>Full Name</span><input style={inp} value={form.full_name} onChange={e => set('full_name', e.target.value)} />
                   <span style={lbl}>Phone</span><input style={inp} value={form.phone} onChange={e => set('phone', e.target.value)} type="tel" />
                   <span style={lbl}>City</span>
-                  <select style={inp} value={form.city || 'Hyderabad'} onChange={e => set('city', e.target.value)}>
+                  <select style={inp} value={form.city} onChange={e => set('city', e.target.value)}>
+                    <option value="" disabled>Select your city</option>
                     {CITY_NAMES.map(c => (
                       <option key={c} value={c}>{c}</option>
                     ))}
