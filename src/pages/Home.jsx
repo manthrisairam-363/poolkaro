@@ -10,7 +10,7 @@ import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
 import BottomNav from '../components/BottomNav'
 import WhatsAppChannel from '../components/WhatsAppChannel'
-import { enablePush, getPushState } from '../lib/pushNotifications'
+import { enablePush, watchPushState } from '../lib/pushNotifications'
 import { getSuggestions, resolveArea } from '../lib/cities'
 import PickupPoints, { pointsText, rideDistances, DistanceLine, NEAR_PICKUP_M } from '../components/PickupPoints'
 
@@ -92,9 +92,19 @@ function LocationInput({ label, value, onChange, showSug, setShowSug, liveLocati
 
 export default function Home() {
   const { profile, user } = useAuth()
-  const [pushState, setPushState] = useState('on')   // 'on' default avoids a banner flash before the check resolves
+  const [pushState, setPushState] = useState('wait')   // 'wait' = not known yet, so no banner flash
   const [pushBannerDismissed, setPushBannerDismissed] = useState(() => { try { return !!localStorage.getItem('push_banner_dismissed') } catch (_) { return false } })
-  useEffect(() => { getPushState().then(setPushState) }, [])
+  useEffect(() => watchPushState(setPushState), [])
+  // One request at a time: on the first visit with alerts off, ask only for alerts. The pin pop-up waits for the next visit.
+  const [alertsFirst, setAlertsFirst] = useState(() => { try { return !!sessionStorage.getItem('ck_alerts_visit') } catch (_) { return false } })
+  useEffect(() => {
+    if (pushState !== 'off' || pushBannerDismissed) return
+    try {
+      if (localStorage.getItem('ck_alerts_seen')) return
+      localStorage.setItem('ck_alerts_seen', '1'); sessionStorage.setItem('ck_alerts_visit', '1')
+      setAlertsFirst(true)
+    } catch (_) {}
+  }, [pushState])
   async function enableNotifs() {
     const s = await enablePush(user.id)
     setPushState(s)
@@ -918,7 +928,7 @@ export default function Home() {
       <BottomNav />
       <GuidedTour />
       {!maintenance && <HomePopup popups={popups} />}
-      {!maintenance && <PinPrompt commute={myCommute} blocked={popupDue !== 'no'} />}
+      {!maintenance && <PinPrompt commute={myCommute} blocked={popupDue !== 'no' || pushState === 'wait' || alertsFirst} />}
       {selectedDriver && <DriverProfileModal driverId={selectedDriver} onClose={() => setSelectedDriver(null)} />}
     </div>
   )
