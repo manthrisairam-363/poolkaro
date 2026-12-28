@@ -928,7 +928,7 @@ export default function Home() {
       <BottomNav />
       <GuidedTour />
       {!maintenance && <HomePopup popups={popups} />}
-      {!maintenance && <PinPrompt commute={myCommute} blocked={popupDue !== 'no' || pushState === 'wait' || alertsFirst} />}
+      {!maintenance && <PinPrompt commute={myCommute} onSaved={c => setMyCommute(m => ({ ...m, ...c }))} blocked={popupDue !== 'no' || pushState === 'wait' || alertsFirst} />}
       {selectedDriver && <DriverProfileModal driverId={selectedDriver} onClose={() => setSelectedDriver(null)} />}
     </div>
   )
