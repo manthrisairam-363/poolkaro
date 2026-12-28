@@ -3,7 +3,8 @@ import { formatTime, formatDate } from '../lib/utils'
 import { getCompanyFromEmail } from '../lib/companyDomains'
 import DriverProfileModal from '../components/DriverProfileModal'
 import GuidedTour from '../components/GuidedTour'
-import HomePopup from '../components/HomePopup'
+import HomePopup, { nextPopup } from '../components/HomePopup'
+import PinPrompt from '../components/PinPrompt'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
@@ -11,6 +12,7 @@ import BottomNav from '../components/BottomNav'
 import WhatsAppChannel from '../components/WhatsAppChannel'
 import { enablePush, getPushState } from '../lib/pushNotifications'
 import { getSuggestions, resolveArea } from '../lib/cities'
+import PickupPoints, { pointsText, rideDistances, DistanceLine, NEAR_PICKUP_M } from '../components/PickupPoints'
 
 // ── Route ranking without maps ──
 // Every area in src/lib/cities.js carries a zone (Uppal → East, Kokapet → IT
@@ -120,7 +122,19 @@ export default function Home() {
   // redraws or reloads the screen (approving a request, an app update) comes back to the SAME day
   // instead of jumping to Today.
   const [selectedDate, setSelectedDateRaw] = useState(() => {
-    const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000).toISOString().split('T')[0]
+    const nowIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+    const todayIST = nowIST.toISOString().split('T')[0]
+    // Opened from the evening "rides on your route" message: ?day=2026-12-29, or ?day=next
+    // (= tomorrow when tapped in the afternoon/evening, today when tapped the next morning).
+    try {
+      const want = new URLSearchParams(window.location.search).get('day')
+      if (want) {
+        window.history.replaceState(window.history.state, '', window.location.pathname)
+        const tomorrowIST = new Date(nowIST.getTime() + 86400000).toISOString().split('T')[0]
+        const iso = want === 'next' ? (nowIST.getUTCHours() < 12 ? todayIST : tomorrowIST) : want
+        if (/^\d{4}-\d{2}-\d{2}$/.test(iso) && iso >= todayIST) { sessionStorage.setItem('ck_home_day', iso); sessionStorage.setItem('ck_skip_prompts', '1'); return iso }
+      }
+    } catch (_) {}
     try { const saved = sessionStorage.getItem('ck_home_day'); if (saved && saved >= todayIST) return saved } catch (_) {}
     return todayIST
   })
@@ -147,15 +161,28 @@ export default function Home() {
   const [announcement, setAnnouncement] = useState('')
   const [maintenance, setMaintenance] = useState(false)
   const [popups, setPopups] = useState([])
+  // 'wait' until settings load; then whether an admin popup is due on this visit (the pin prompt gives way to it).
+  const [popupDue, setPopupDue] = useState('wait')
   // The user's saved daily commute — used to rank rides on their route first.
   const [myCommute, setMyCommute] = useState(null)
   useEffect(() => {
     if (!user?.id) return
     supabase.from('commute_schedules')
-      .select('home_label, home_zone, office_label, office_zone, morning_time, evening_time')
+      .select('*')   // incl. home/office pins (25_point_pins.sql) for distances
       .eq('user_id', user.id).maybeSingle()
       .then(({ data }) => setMyCommute(data || null))
   }, [user?.id])
+  // Pickup distance (m) from my pinned start, when it is within 3 km — else null. Used to sort and to mark "on your route".
+  const nearPickup = (r) => {
+    if (r.driver_id === user?.id) return null
+    const d = rideDistances(r, myCommute)
+    if (!d || d.pickupM == null || d.pickupM > NEAR_PICKUP_M) return null
+    // It must also END on my side: an evening ride starting at my office but going across the city is not mine.
+    if (d.dropM != null) return d.dropM <= 5000 ? d.pickupM : null
+    const c = myCommute, evening = d.pickupFrom === 'office'
+    const end = evening ? endScore(profile?.city, c.home_label, c.home_zone, r.to_location) : endScore(profile?.city, c.office_label, c.office_zone, r.to_location)
+    return end >= 1.5 ? d.pickupM : null
+  }
 
   // Fetch app settings
   useEffect(() => {
@@ -167,8 +194,10 @@ export default function Home() {
       setMaintenance(map.maintenance_mode === 'true')
       try {
         const v = map.home_popup ? JSON.parse(map.home_popup) : []
-        setPopups(Array.isArray(v) ? v : (v && v.image_url ? [v] : []))
-      } catch (_) { setPopups([]) }
+        const list = Array.isArray(v) ? v : (v && v.image_url ? [v] : [])
+        setPopups(list)
+        setPopupDue(nextPopup(list, profile) ? 'yes' : 'no')
+      } catch (_) { setPopups([]); setPopupDue('no') }
     }
     fetchSettings()
   }, [])
@@ -280,14 +309,23 @@ export default function Home() {
     const istOffset = 5.5 * 60 * 60 * 1000
     const today = new Date(Date.now() + istOffset).toISOString().split('T')[0]
 
-    const { data } = await supabase
+    const q = (cols) => supabase
       .from('ride_requests')
-      .select('*, profiles(full_name, is_verified, work_email, work_email_verified, email)')
+      .select(`*, profiles(${cols})`)
       .eq('status', 'active')
       .gte('ride_date', today)
       .order('created_at', { ascending: false })
+    // A request has no city of its own, so the requester's city is read with it.
+    let { data, error } = await q('full_name, is_verified, work_email, work_email_verified, email, city')
+    if (error) ({ data } = await q('full_name, is_verified, work_email, work_email_verified, email'))   // never lose the list over one column
 
-    setRequests(data || [])
+    // Only requests from my own city (mine always), and not ones whose time passed over an hour ago.
+    const myCity = profile?.city || 'Hyderabad'
+    setRequests((data || []).filter(r => {
+      if (r.rider_id === user?.id) return true
+      if (r.profiles && 'city' in r.profiles && (r.profiles.city || 'Hyderabad') !== myCity) return false
+      return minutesSinceDeparture(r) <= 60
+    }))
 
     // Check if current user has an active request
     const mine = (data || []).find(r => r.rider_id === user?.id)
@@ -391,6 +429,15 @@ export default function Home() {
     }
     return true
   }).sort((a, b) => {
+    // 0) Rides whose pinned pickup is within 3 km of my pinned start come first. Among those, by
+    //    departure time (sorting them by distance put a 3:30 pm ride above the 9:00 am one).
+    const na = nearPickup(a), nb = nearPickup(b)
+    if ((na != null) !== (nb != null)) return na != null ? -1 : 1
+    if (na != null && nb != null) {
+      const t = String(a.ride_time || '').localeCompare(String(b.ride_time || ''))
+      if (t !== 0) return t
+      return na - nb
+    }
     // 1) Rides on the rider's saved commute first (same area > same zone > none)
     const ca = commuteScore(myCommute, a, profile?.city), cb = commuteScore(myCommute, b, profile?.city)
     if (cb !== ca) return cb - ca
@@ -403,8 +450,19 @@ export default function Home() {
     // 3) Then by departure time — nobody ever sees an empty page
     return String(a.ride_time || '').localeCompare(String(b.ride_time || ''))
   })
-  // "On your route" = at least one end matches the saved commute by area/zone.
-  const onRouteCount = myCommute ? filtered.filter(r => r.driver_id !== user?.id && commuteScore(myCommute, r, profile?.city) >= 1.5).length : 0
+  // "On your route" = pickup within 3 km of my pin, or at least one end matches the commute by area/zone.
+  const isOnRoute = (r) => !!myCommute && (nearPickup(r) != null || commuteScore(myCommute, r, profile?.city) >= 1.5)
+  const onRouteCount = myCommute ? filtered.filter(r => r.driver_id !== user?.id && isOnRoute(r)).length : 0
+  // Rider requests, most relevant first: ones on MY commute route, then the rest of my city.
+  const reqOnRoute = (r) => !!myCommute && commuteScore(myCommute, r, profile?.city) >= 1.5
+  const sortedRequests = [...requests].sort((a, b) => (reqOnRoute(b) ? 1 : 0) - (reqOnRoute(a) ? 1 : 0))
+  // The banner above the rides interrupts, so it shows only requests an owner can serve: on my route
+  // when I have a commute saved, otherwise anything in my city.
+  const bannerRequests = sortedRequests.filter(r => r.rider_id !== user?.id && (!myCommute || reqOnRoute(r)))
+  // Nudge: rides have exact pickup pins, but I haven't pinned my own home/office yet.
+  const myPinsMissing = !!myCommute && myCommute.home_lat == null && myCommute.office_lat == null
+  const ridesHavePins = filtered.some(r => r.driver_id !== user?.id && r.pickup_lat != null)
+  const [pinNudgeHidden, setPinNudgeHidden] = useState(() => { try { return localStorage.getItem('ck_pin_nudge_hidden') === '1' } catch (_) { return false } })
 
 
   // Pull to refresh
@@ -612,12 +670,12 @@ export default function Home() {
         )}
 
         {/* Rider requests for drivers */}
-        {filter !== 'requests' && requests.filter(r => r.rider_id !== user?.id).length > 0 && (
+        {filter !== 'requests' && bannerRequests.length > 0 && (
           <div style={{ background: '#eff6ff', borderRadius: 12, padding: '10px 12px', marginBottom: 10, border: '1px solid #bfdbfe' }}>
             <div style={{ fontSize: 10, fontWeight: 700, color: '#2563eb', marginBottom: 5 }}>
-              🙋 {requests.filter(r => r.rider_id !== user?.id).length} RIDERS LOOKING FOR A RIDE
+              🙋 {bannerRequests.length} {bannerRequests.length === 1 ? 'RIDER' : 'RIDERS'} LOOKING FOR A RIDE{myCommute ? ' ON YOUR ROUTE' : ''}
             </div>
-            {requests.filter(r => r.rider_id !== user?.id).slice(0,2).map(req => (
+            {bannerRequests.slice(0,2).map(req => (
               <div key={req.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '4px 0', borderTop: '1px solid #dbeafe' }}>
                 <div>
                   <div style={{ fontSize: 11, color: '#1e40af', fontWeight: 600 }}>{req.from_location} → {req.to_location}</div>
@@ -638,7 +696,7 @@ export default function Home() {
             <button onClick={() => navigate('/request')} style={{ width: '100%', padding: 13, background: '#0f172a', color: '#facc15', border: 'none', borderRadius: 12, fontSize: 14, fontWeight: 700, cursor: 'pointer', marginBottom: 12 }}>
               + Post My Ride Request
             </button>
-            {requests.map(req => {
+            {sortedRequests.map(req => {
               const initials = req.profiles?.full_name?.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase() || '?'
               const co = getCompanyFromEmail(req.profiles?.work_email_verified ? req.profiles?.work_email : req.profiles?.email)
               return (
@@ -649,6 +707,7 @@ export default function Home() {
                       <div style={{ fontWeight: 700, fontSize: 13, display: 'flex', alignItems: 'center', gap: 6 }}>
                         {req.profiles?.full_name}
                         {req.rider_id === user?.id && <span style={{ background: '#facc15', borderRadius: 5, padding: '1px 6px', fontSize: 9, fontWeight: 700, color: '#111' }}>YOURS</span>}
+                        {req.rider_id !== user?.id && reqOnRoute(req) && <span style={{ background: '#dcfce7', borderRadius: 5, padding: '1px 6px', fontSize: 9, fontWeight: 700, color: '#166534' }}>ON YOUR ROUTE</span>}
                         {co && <span style={{ background: '#f8fafc', color: '#334155', fontSize: 9, padding: '1px 6px', borderRadius: 6, fontWeight: 700 }}>{co.name}</span>}
                       </div>
                       <div style={{ fontSize: 11, color: '#888' }}>Needs {req.seats_needed} seat{req.ride_time ? ` · ${formatTime(req.ride_time)}` : ''} · {new Date(req.ride_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</div>
@@ -692,6 +751,16 @@ export default function Home() {
           </div>
         ) : (
           <div>
+            {myPinsMissing && ridesHavePins && !pinNudgeHidden && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, background: '#eff6ff', border: '1px solid #bfdbfe', borderRadius: 12, padding: '10px 12px', marginBottom: 10 }}>
+                <div onClick={() => navigate('/commute')} style={{ flex: 1, cursor: 'pointer' }}>
+                  <div style={{ fontSize: 13, fontWeight: 700, color: '#1e3a8a' }}>📍 See how far each pickup is from you</div>
+                  <div style={{ fontSize: 11.5, color: '#3b82f6', marginTop: 2 }}>Pin your home and office once — closest rides come first. Tap to set →</div>
+                </div>
+                <button onClick={() => { setPinNudgeHidden(true); try { localStorage.setItem('ck_pin_nudge_hidden', '1') } catch (_) {} }}
+                  aria-label="Hide" style={{ background: 'none', border: 'none', color: '#93c5fd', fontSize: 18, cursor: 'pointer', padding: 0 }}>✕</button>
+              </div>
+            )}
             {/* MY RIDES shown at top — slightly bigger */}
             {filtered.filter(r => r.driver_id === user?.id).map(ride => (
               <MyRideCard key={ride.id} ride={ride} navigate={navigate} getCompanyFromEmail={getCompanyFromEmail} onTogglePause={togglePause} onChanged={() => fetchRides({ silent: true })} />
@@ -699,8 +768,8 @@ export default function Home() {
             {/* ALL OTHER RIDES — compact. Rides on the rider's commute come first,
                 then a divider, then everything else by time. */}
             {filtered.filter(r => r.driver_id !== user?.id).map((ride, i, arr) => {
-              const onRoute = onRouteCount > 0 && commuteScore(myCommute, ride, profile?.city) >= 1.5
-              const prevOnRoute = i > 0 && commuteScore(myCommute, arr[i - 1], profile?.city) >= 1.5
+              const onRoute = onRouteCount > 0 && isOnRoute(ride)
+              const prevOnRoute = i > 0 && isOnRoute(arr[i - 1])
               const showHeader = onRouteCount > 0 && (i === 0 || (prevOnRoute && !onRoute))
               return (
                 <div key={ride.id}>
@@ -712,7 +781,7 @@ export default function Home() {
                       <div style={{ flex: 1, height: 1, background: '#e5e7eb' }} />
                     </div>
                   )}
-                  <CompactRideCard ride={ride} onTap={() => setSheetRide(ride)} getCompanyFromEmail={getCompanyFromEmail} myStatus={bookedRideIds.has(ride.id) ? 'booked' : requestedRideIds.has(ride.id) ? 'requested' : null} myBookingId={requestedMap[ride.id] || bookedMap[ride.id]} onMessage={(id) => navigate(`/chat/${id}`)} onWithdraw={withdrawRequest} onPay={() => navigate(`/book/${ride.id}`)} />
+                  <CompactRideCard ride={ride} dist={rideDistances(ride, myCommute)} onTap={() => setSheetRide(ride)} getCompanyFromEmail={getCompanyFromEmail} myStatus={bookedRideIds.has(ride.id) ? 'booked' : requestedRideIds.has(ride.id) ? 'requested' : null} myBookingId={requestedMap[ride.id] || bookedMap[ride.id]} onMessage={(id) => navigate(`/chat/${id}`)} onWithdraw={withdrawRequest} onPay={() => navigate(`/book/${ride.id}`)} />
                 </div>
               )
             })}
@@ -791,6 +860,8 @@ export default function Home() {
                         <div style={{ fontSize: 14, fontWeight: 700, color: '#0f172a' }}>{sheetRide.to_location}</div>
                       </div>
                     </div>
+                    <PickupPoints ride={sheetRide} />
+                    <DistanceLine dist={rideDistances(sheetRide, myCommute)} style={{ marginTop: -4, marginBottom: 10 }} />
                     {sheetRide.route_description && (
                       <div style={{ background: '#f0f9ff', borderRadius: 10, padding: '8px 12px', display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10 }}>
                         <span style={{ fontSize: 13 }}>🛣️</span>
@@ -847,13 +918,14 @@ export default function Home() {
       <BottomNav />
       <GuidedTour />
       {!maintenance && <HomePopup popups={popups} />}
+      {!maintenance && <PinPrompt commute={myCommute} blocked={popupDue !== 'no'} />}
       {selectedDriver && <DriverProfileModal driverId={selectedDriver} onClose={() => setSelectedDriver(null)} />}
     </div>
   )
 }
 
 // ── COMPACT RIDE CARD (other rides) ──
-function CompactRideCard({ ride, onTap, getCompanyFromEmail, myStatus, myBookingId, onMessage, onWithdraw, onPay }) {
+function CompactRideCard({ ride, dist, onTap, getCompanyFromEmail, myStatus, myBookingId, onMessage, onWithdraw, onPay }) {
   const emailForBadge = ride.profiles?.work_email_verified ? ride.profiles?.work_email : ride.profiles?.email
   const co = getCompanyFromEmail(emailForBadge)
   const initials = ride.profiles?.full_name?.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase() || '?'
@@ -907,6 +979,9 @@ function CompactRideCard({ ride, onTap, getCompanyFromEmail, myStatus, myBooking
         <span style={{ fontSize: 13, fontWeight: 700, color: '#0f172a', flex: 1, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', textAlign: 'right' }}>{ride.to_location}</span>
         <span style={{ width: 7, height: 7, borderRadius: '50%', background: '#f59e0b', flexShrink: 0 }} />
       </div>
+      {/* Exact pickup/drop: a hint on the list, the full version with map links once booked */}
+      {myStatus === 'booked' ? <PickupPoints ride={ride} style={{ marginTop: -2, marginBottom: 8 }} /> : <PickupPoints ride={ride} compact style={{ marginTop: -4, marginBottom: 4, paddingLeft: 2 }} />}
+      <DistanceLine dist={dist} style={{ paddingLeft: 2 }} />
 
       {/* Time + car — the details users said were missing */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 14, fontSize: 12, color: '#475569', flexWrap: 'wrap' }}>
@@ -991,7 +1066,7 @@ function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause, onChan
 
 📍 From: ${ride.from_location}
 📍 To: ${ride.to_location}
-${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}💰 Fare: ₹${ride.fare} per seat
+${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}${pointsText(ride)}💰 Fare: ₹${ride.fare} per seat
 💺 Seats Available: ${ride.seats_available}
 
 🔗 Book this ride: ${link}`
@@ -1032,6 +1107,7 @@ ${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}�
           <div style={{ fontSize: 10, color: '#94a3b8' }}>per seat</div>
         </div>
       </div>
+      <PickupPoints ride={ride} />
       {/* Meta */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'nowrap' }}>
         <span style={{ background: '#f8fafc', border: '1px solid #e2e8f0', borderRadius: 8, padding: '4px 10px', fontSize: 11, color: '#475569', fontWeight: 600, whiteSpace: 'nowrap' }}>🕐 {formatTime(ride.ride_time)}</span>

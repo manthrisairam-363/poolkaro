@@ -4,6 +4,7 @@ import { supabase } from './lib/supabase'
 import { detectPlatform } from './lib/platform'
 import RequestRide from './pages/RequestRide'
 import DeleteAccount from './pages/DeleteAccount'
+import StopEmails from './pages/StopEmails'
 import CommuteSetup from './components/CommuteSetup'
 import { AuthProvider, useAuth } from './lib/AuthContext'
 import Login from './pages/Login'
@@ -222,7 +223,10 @@ function CommuteEdit() {
 
 function AppRoutes() {
   const { user, profile, loading, profileError, fetchProfile, signOut } = useAuth()
-  usePushNotifications(user?.id)
+  // Only once sign-up is finished. It used to start 3 seconds after login, in the middle of the sign-up form,
+  // when the account has no profile yet: the server refused to save it, and it was not tried again until
+  // the next time the app was opened. Most new users never came back, so they never got a single push.
+  usePushNotifications(profile?.onboarding_complete ? user?.id : null)
   useAppUpdate()
   const location = useLocation()
 
@@ -245,6 +249,7 @@ function AppRoutes() {
   // Uses the router location (not window.location) so the page follows back/forward.
   const publicPath = location.pathname.replace(/\/+$/, '')
   if (publicPath === '/delete-account') return <DeleteAccount />
+  if (publicPath === '/stop-emails') return <StopEmails />
   if (publicPath === '/terms') return <TermsPrivacy key="terms" initialTab="terms" />
   if (publicPath === '/privacy') return <TermsPrivacy key="privacy" initialTab="privacy" />
   if (publicPath === '/refund-policy') return <TermsPrivacy key="refund" initialTab="terms" focusId="sec-terms-4" />

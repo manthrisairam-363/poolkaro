@@ -6,6 +6,7 @@ import { useAuth } from '../lib/AuthContext'
 import { hasRated, getBookingRatings, submitRating as submitRatingLib } from '../lib/ratings'
 import BottomNav from '../components/BottomNav'
 import PayFare from '../components/PayFare'
+import PickupPoints, { pointsText } from '../components/PickupPoints'
 
 // Fare payment state of a booking. The rider only CLAIMS; the owner CONFIRMS.
 //   confirmed → owner ticked received · claimed → rider says paid, owner hasn't checked
@@ -247,7 +248,7 @@ function DriverRideCard({ ride, onCancel, onEdit, onCancelAll, unreadCounts = {}
 
 📍 From: ${ride.from_location}
 📍 To: ${ride.to_location}
-${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}💰 Fare: ₹${ride.fare} per seat
+${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}${pointsText(ride)}💰 Fare: ₹${ride.fare} per seat
 💺 Seats Available: ${ride.seats_available}
 
 🔗 Book this ride: ${link}`
@@ -384,6 +385,7 @@ ${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}�
           <div style={{ fontWeight: 700, fontSize: 15 }}>{ride.from_location} → {ride.to_location}</div>
           <div style={{ color: '#888', fontSize: 12, marginTop: 3 }}>{new Date(ride.ride_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} · {formatTime(ride.ride_time)}</div>
           {ride.route_description && <div style={{ color: '#aaa', fontSize: 11, marginTop: 2 }}>🛣️ {ride.route_description}</div>}
+          <PickupPoints ride={ride} compact />
         </div>
         <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: 4 }}>
           <span style={{ background: isToOffice ? '#dbeafe' : '#fce7f3', color: isToOffice ? '#1d4ed8' : '#be185d', borderRadius: 20, padding: '2px 8px', fontSize: 10, fontWeight: 600 }}>{isToOffice ? '🏢 Office' : '🏠 Home'}</span>
@@ -691,7 +693,7 @@ export default function MyRides() {
     try {
       const [ridesRes, bookingsRes] = await Promise.all([
         supabase.from('rides').select('*').eq('driver_id', user.id).order('ride_date', { ascending: false }),
-        supabase.from('bookings').select('*, rides(driver_id, from_location, to_location, ride_date, ride_time, fare, ride_type, vehicle_model, vehicle_number, profiles(full_name, phone, upi_id, pay_by_phone))').eq('rider_id', user.id).order('created_at', { ascending: true }),
+        supabase.from('bookings').select('*, rides(*, profiles(full_name, phone, upi_id, pay_by_phone))').eq('rider_id', user.id).order('created_at', { ascending: true }),
       ])
       if (!ridesRes.error) {
         setRides(ridesRes.data || [])
@@ -857,6 +859,7 @@ export default function MyRides() {
                     </div>
                     <span style={{ background: '#fef3c7', color: '#b45309', borderRadius: 20, padding: '3px 10px', fontSize: 11, fontWeight: 700, whiteSpace: 'nowrap' }}>⏳ Awaiting approval</span>
                   </div>
+                  <PickupPoints ride={b.rides} style={{ marginTop: 8, marginBottom: 0 }} />
                   <div style={{ marginTop: 8, fontSize: 12, color: '#92400e', background: '#fef9ec', borderRadius: 8, padding: '8px 10px', lineHeight: 1.6 }}>
                     Waiting for {b.rides?.profiles?.full_name?.split(' ')[0] || 'the owner'} to approve. <b>₹2 is charged only if they approve</b> — nothing yet.
                   </div>
@@ -873,6 +876,7 @@ export default function MyRides() {
                   <div style={{ color: '#888', fontSize: 12, marginTop: 3 }}>
                     {b.rides?.ride_date && new Date(b.rides.ride_date).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })} · {formatTime(b.rides?.ride_time)}
                   </div>
+                  <PickupPoints ride={b.rides} style={{ marginTop: 8, marginBottom: 0 }} />
                   {b.rides?.profiles && (
                     <div style={{ marginTop: 8, background: '#f8f9fa', borderRadius: 8, padding: '8px 10px' }}>
                       <div style={{ fontSize: 12, color: '#888', marginBottom: 4 }}>🚗 Car Owner</div>

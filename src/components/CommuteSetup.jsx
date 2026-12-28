@@ -1,7 +1,10 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
 import { getZones, cityKeyFor, resolveArea } from '../lib/cities'
+import { eveningLooksAM, plus12 } from '../lib/commuteTime'
+import { formatTime } from '../lib/utils'
+import { PointField, writeWithFallback, sameSpot, SAME_SPOT_MSG } from './PickupPoints'
 
 const slug = s => (s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 const DAYS = [['Mon', 1], ['Tue', 2], ['Wed', 3], ['Thu', 4], ['Fri', 5], ['Sat', 6], ['Sun', 7]]
@@ -73,28 +76,53 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
   const [seats, setSeats] = useState(3)
   const [fare, setFare] = useState('')
   const [autoPost, setAutoPost] = useState(true)
+  const [homePoint, setHomePoint] = useState('')      // exact pickup point near home (owners)
+  const [officePoint, setOfficePoint] = useState('')  // exact point near office (owners)
+  const [homePin, setHomePin] = useState(null)        // { lat, lng } picked on the map
+  const [officePin, setOfficePin] = useState(null)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
+  const [askEvening, setAskEvening] = useState(false)   // "5:30 AM — did you mean 5:30 PM?"
+
+  // Opened from the "set your exact spot" popup: go straight to the pins.
+  const [movedFrom, setMovedFrom] = useState('')          // set when the saved commute is for another city
+  const pinsRef = useRef(null)
+  const [loaded, setLoaded] = useState(false)
+  useEffect(() => {
+    if (!loaded || new URLSearchParams(window.location.search).get('pins') !== '1') return
+    const t = setTimeout(() => pinsRef.current?.scrollIntoView({ block: 'center' }), 150)
+    return () => clearTimeout(t)
+  }, [loaded])
 
   useEffect(() => {
     if (!user?.id) return
     supabase.from('commute_schedules').select('*').eq('user_id', user.id).maybeSingle().then(({ data }) => {
+      setLoaded(true)
       if (!data) return
-      setHome({ custom: data.home_custom, label: data.home_label, area: data.home_area, zone: data.home_zone })
-      setOffice({ custom: data.office_custom, label: data.office_label, area: data.office_area, zone: data.office_zone })
+      // The saved commute is for another city (28_city_ratings_health.sql): keep times, days and fare, ask for places again.
+      const moved = !!data.city && cityKeyFor(data.city) !== cityKeyFor(profile?.city)
+      if (moved) setMovedFrom(data.city)
+      if (!moved) setHome({ custom: data.home_custom, label: data.home_label, area: data.home_area, zone: data.home_zone })
+      if (!moved) setOffice({ custom: data.office_custom, label: data.office_label, area: data.office_area, zone: data.office_zone })
       if (data.morning_time) setMorning(data.morning_time.slice(0, 5))
       if (data.evening_time) setEvening(data.evening_time.slice(0, 5))
       if (data.working_days?.length) setDays(data.working_days)
       if (data.seats_offered) setSeats(data.seats_offered)
       if (data.usual_fare) setFare(String(data.usual_fare))
       if (typeof data.auto_post === 'boolean') setAutoPost(data.auto_post)
+      if (moved) return
+      setHomePoint(data.home_point || ''); setOfficePoint(data.office_point || '')
+      setHomePin(data.home_lat != null ? { lat: data.home_lat, lng: data.home_lng } : null)
+      setOfficePin(data.office_lat != null ? { lat: data.office_lat, lng: data.office_lng } : null)
     })
   }, [user?.id])
 
   const toggleDay = d => setDays(ds => ds.includes(d) ? ds.filter(x => x !== d) : [...ds, d].sort())
 
-  async function save() {
+  // eveningAnswer: the evening time picked in the AM/PM question, when it was asked.
+  async function save(eveningAnswer) {
     setError('')
+    const eveningTime = eveningAnswer || evening
     if (!home?.label?.trim() || !office?.label?.trim()) { setError('Please choose your home and office areas'); return }
     if (home.area === office.area) { setError('Home and office areas cannot be the same'); return }
     if (days.length === 0) { setError('Select at least one working day'); return }
@@ -103,16 +131,26 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       if (!f || f <= 0) { setError('Enter the usual fare you charge per seat (₹)'); return }
       if (f > 2000) { setError('That fare looks too high — enter the per-seat fare in ₹'); return }
     }
+    if (sameSpot(homePin, officePin)) { setError(SAME_SPOT_MSG.replace('pickup and drop', 'home and office')); return }
+    if (!eveningAnswer && eveningLooksAM(morning, evening)) { setAskEvening(true); return }
+    setAskEvening(false)
     setSaving(true)
-    const { error: err } = await supabase.from('commute_schedules').upsert({
+    const row = {
       user_id: user.id,
       home_area: home.area, home_label: home.label.trim(), home_zone: home.zone, home_custom: !!home.custom,
       office_area: office.area, office_label: office.label.trim(), office_zone: office.zone, office_custom: !!office.custom,
-      morning_time: morning || null, evening_time: evening || null,
+      morning_time: morning || null, evening_time: eveningTime || null,
       working_days: days, seats_offered: isCarOwner ? seats : 3,
       usual_fare: isCarOwner ? Number(fare) : null,
       auto_post: isCarOwner ? autoPost : true, is_active: true, updated_at: new Date().toISOString(),
-    }, { onConflict: 'user_id' })
+      // Owners: copied onto every auto-posted ride. Riders: private — only used on their own phone to
+      // show how far each ride's pickup is from them (and visible to admins, like the rest of the commute).
+      home_point: homePoint.trim() || null, office_point: officePoint.trim() || null,
+      home_lat: homePin?.lat ?? null, home_lng: homePin?.lng ?? null,
+      office_lat: officePin?.lat ?? null, office_lng: officePin?.lng ?? null,
+    }
+    // If the database is a step behind (24/25 not run), the commute is still saved, without points/pins.
+    const { error: err } = await writeWithFallback(r => supabase.from('commute_schedules').upsert(r, { onConflict: 'user_id' }), row)
     if (err) { setError(err.message); setSaving(false); return }
     await supabase.from('profiles').update({ commute_setup_done: true }).eq('id', user.id)
     // If a car owner turned auto-post OFF, remove their upcoming unbooked auto rides.
@@ -150,6 +188,11 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       </div>
 
       <div style={{ background: '#1a1a1a', borderRadius: 20, padding: 20, flex: 1 }}>
+        {movedFrom && (
+          <div style={{ background: 'rgba(250,204,21,0.1)', border: '1px solid #facc15', borderRadius: 12, padding: 12, marginBottom: 14, fontSize: 13, color: '#fde68a', lineHeight: 1.5 }}>
+            📍 Your city is now <b>{profile?.city || 'Hyderabad'}</b>. Your old home and office were in {movedFrom}, so please choose them again.
+          </div>
+        )}
         {error && <div style={{ color: '#ef4444', fontSize: 12, marginBottom: 12 }}>{error}</div>}
 
         <AreaField label="🏠 Home area" zones={zones} value={home} onChange={setHome} city={profile?.city} />
@@ -160,11 +203,14 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
             <label style={fieldLabel}>🌅 Leave home</label>
             <input type="time" value={morning} onChange={e => setMorning(e.target.value)}
               style={{ width: '100%', padding: '11px 12px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+            <div style={{ fontSize: 12, color: '#aaa', marginTop: 5 }}>{morning ? formatTime(morning) : ''}</div>
           </div>
           <div style={{ flex: 1 }}>
             <label style={fieldLabel}>🌆 Leave office</label>
             <input type="time" value={evening} onChange={e => setEvening(e.target.value)}
-              style={{ width: '100%', padding: '11px 12px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+              style={{ width: '100%', padding: '11px 12px', background: '#222', border: `1.5px solid ${eveningLooksAM(morning, evening) ? '#f87171' : '#333'}`, borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+            {/* Phones set to 24-hour time show no AM/PM in the picker, so say it in words. */}
+            <div style={{ fontSize: 12, color: eveningLooksAM(morning, evening) ? '#f87171' : '#aaa', marginTop: 5 }}>{evening ? formatTime(evening) : ''}{eveningLooksAM(morning, evening) ? ' in the morning?' : ''}</div>
           </div>
         </div>
 
@@ -202,6 +248,17 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
               What each rider pays you for the trip (paid directly to you). You can change it on any ride later.
             </div>
 
+            <label ref={pinsRef} style={{ ...fieldLabel, margin: '16px 0 4px' }}>📌 Exact pickup points (optional)</label>
+            <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>
+              A landmark riders can find, plus the exact spot on the map. Added to every ride we post for you.
+            </div>
+            <PointField dark label="Near home" placeholder="e.g. Uppal metro station, gate 2" pickerTitle="Exact spot near home"
+              value={homePoint} onText={setHomePoint} areaHint={home?.label} city={profile?.city}
+              pin={homePin} onPin={setHomePin} otherPin={officePin} otherLabel="office point" />
+            <PointField dark label="Near office" placeholder="e.g. GAR tower, main gate" pickerTitle="Exact spot near office"
+              value={officePoint} onText={setOfficePoint} areaHint={office?.label} city={profile?.city}
+              pin={officePin} onPin={setOfficePin} otherPin={homePin} otherLabel="home point" />
+
             <div onClick={() => setAutoPost(a => !a)} style={{ marginTop: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#222', border: '1.5px solid #333', borderRadius: 12, padding: '12px 14px', cursor: 'pointer' }}>
               <div style={{ paddingRight: 12 }}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: '#fff' }}>🔄 Auto-post my rides</div>
@@ -216,7 +273,34 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
           </>
         )}
 
-        <button onClick={save} disabled={saving} style={{
+        {!isCarOwner && (
+          <div ref={pinsRef} style={{ marginTop: 18 }}>
+            <label style={{ ...fieldLabel, margin: '0 0 4px' }}>📍 Pin your home & office (optional)</label>
+            <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>
+              We show how far each ride's pickup is from you and list the closest first. Your pins are never shown to other users.
+            </div>
+            <PointField dark label="Home" placeholder="e.g. your street or apartment" pickerTitle="Your home"
+              value={homePoint} onText={setHomePoint} areaHint={home?.label} city={profile?.city}
+              pin={homePin} onPin={setHomePin} otherPin={officePin} otherLabel="office" />
+            <PointField dark label="Office" placeholder="e.g. your office building or gate" pickerTitle="Your office"
+              value={officePoint} onText={setOfficePoint} areaHint={office?.label} city={profile?.city}
+              pin={officePin} onPin={setOfficePin} otherPin={homePin} otherLabel="home" />
+          </div>
+        )}
+
+        {askEvening && (
+          <div role="alertdialog" aria-label="Check your evening time" style={{ marginTop: 18, background: 'rgba(250,204,21,0.1)', border: '1.5px solid #facc15', borderRadius: 12, padding: 14 }}>
+            <div style={{ color: '#fff', fontSize: 14, fontWeight: 700, marginBottom: 10 }}>You leave office at {formatTime(evening)}, in the morning?</div>
+            <button onClick={() => { const pm = plus12(evening); setEvening(pm); save(pm) }} style={{ width: '100%', padding: 12, background: '#facc15', color: '#111', border: 'none', borderRadius: 10, fontSize: 14, fontWeight: 800, cursor: 'pointer' }}>
+              No, {formatTime(plus12(evening))}
+            </button>
+            <button onClick={() => save(evening)} style={{ width: '100%', padding: 10, marginTop: 8, background: 'transparent', color: '#aaa', border: '1px solid #444', borderRadius: 10, fontSize: 13, cursor: 'pointer' }}>
+              Yes, {formatTime(evening)} is right
+            </button>
+          </div>
+        )}
+
+        <button onClick={() => save()} disabled={saving} style={{
           width: '100%', padding: 14, marginTop: 20, background: '#facc15', color: '#111',
           border: 'none', borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: 'pointer',
         }}>{saving ? 'Saving…' : (isCarOwner ? '🚗 Start auto-posting my rides' : '✅ Save my commute')}</button>

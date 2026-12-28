@@ -1,5 +1,6 @@
 import { createContext, useContext, useEffect, useState } from 'react'
 import { supabase } from '../lib/supabase'
+import { removePushFromDevice } from './pushNotifications'
 
 const AuthContext = createContext(null)
 
@@ -50,6 +51,7 @@ export function AuthProvider({ children }) {
   }
 
   async function signOut() {
+    await removePushFromDevice()   // needs the session, so before signing out
     await supabase.auth.signOut()
     setUser(null)
     setProfile(null)

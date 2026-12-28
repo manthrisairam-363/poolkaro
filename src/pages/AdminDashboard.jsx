@@ -1,19 +1,15 @@
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
-import { platformText } from '../lib/platform'
 import { useAuth } from '../lib/AuthContext'
-import { CITY_NAMES } from '../lib/cities'
+import { CITY_NAMES, cityKeyFor, resolveArea } from '../lib/cities'
+import { APP_BUILD_ID } from '../lib/appUpdate'
 import { formatTime, formatDate } from '../lib/utils'
-
-// How a profile's role is shown across the dashboard
-const ROLE_META = {
-  driver: { short: '🚗 Owner',      long: '🚗 Car owner',        color: '#facc15' },
-  rider:  { short: '🙋 Rider',      long: '🙋 Co-rider',         color: '#60a5fa' },
-  both:   { short: '🚗🙋 Both',     long: '🚗🙋 Owner & rider',  color: '#4ade80' },
-}
-const fmtIST = (ts) => (ts ? new Date(ts).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', timeZone: 'Asia/Kolkata' }) : '—')
-const fmtHHMM = (t) => { const [h, m] = String(t || '').split(':'); return h ? `${((+h % 12) || 12)}:${m} ${+h >= 12 ? 'PM' : 'AM'}` : '—' }
+import PickupPoints, { pointsText } from '../components/PickupPoints'
+import AdminUserPanel, { ROLE_META, fmtIST, fmtHHMM, waLink, fixEveningTime } from '../components/AdminUserPanel'
+import AdminDailyMessage from '../components/AdminDailyMessage'
+import { useBackClose } from '../lib/useBackClose'
+import { eveningLooksAM, plus12 } from '../lib/commuteTime'
 
 // ── India time + money helpers (the whole dashboard speaks IST and paise) ──
 const IST_MS = 5.5 * 3600000
@@ -41,10 +37,26 @@ const BOOKING_BADGE = {
   declined:  { bg: '#3b1212', color: '#f87171' },
   cancelled: { bg: '#3b1212', color: '#f87171' },
 }
+// Apps screen, grouped by what you are doing. Also the source of the screen names in the header.
+const APP_GROUPS = [
+  ['Every day', [['pending', '⏳', 'Pending Requests'], ['rides', '🚗', 'Rides & Bookings'], ['health', '🩺', 'Health']]],
+  ['People', [['users', '👥', 'Users'], ['commutes', '🗺️', 'Commutes'], ['suspicious', '🛡️', 'Safety'], ['feedback', '💡', 'Feedback'], ['ratings', '⭐', 'Ratings'], ['referrals', '🎁', 'Referrals']]],
+  ['Messages', [['digest', '🌙', 'Daily Ride Message'], ['notify', '📢', 'Send Notification'], ['popup', '🖼️', 'Home Popup']]],
+  ['Money', [['revenue', '💰', 'Revenue'], ['recharges', '💳', 'Recharges'], ['subs', '⭐', 'Subscriptions'], ['unpaid', '🧾', 'Unpaid Fares'], ['payouts', '💸', 'Owner Earnings']]],
+  ['System', [['cities', '🏙️', 'Cities'], ['audit', '📜', 'Audit Log'], ['version', '⚙️', 'App Control']]],
+]
+const APP_NAMES = Object.fromEntries(APP_GROUPS.flatMap(([, apps]) => apps.map(([v, icon, label]) => [v, `${icon} ${label}`])))
+const in30Days = () => new Date(Date.now() + 30 * 86400000 + 5.5 * 3600000).toISOString().slice(0, 10)
 const bookingBadge = (s) => BOOKING_BADGE[s] || { bg: '#262626', color: '#9ca3af' }
 
 // Real-revenue bars (wallet recharges in yellow, Pro in purple). `days` = [{date,label,recharge,pro}] in rupees.
 // One-line summary of the health check for the Overview card and the Apps tile.
+// The base checks (20_*.sql) plus the newer ones (28_*.sql), as one list.
+async function loadHealth() {
+  const [a, b] = await Promise.all([supabase.rpc('admin_health_check'), supabase.rpc('admin_health_extra')])
+  if (a.error || !a.data) return { error: a.error?.message || 'No data returned' }
+  return { ...a.data, checks: [...(a.data.checks || []), ...(b.error ? [] : b.data?.checks || [])], extraMissing: !!b.error }
+}
 function healthSummary(health) {
   const grey = { color: '#9ca3af', bg: '#1a1a1a', border: '#222', problems: [] }
   if (!health) return { ...grey, short: 'Checking…', line: 'Checking…' }
@@ -105,6 +117,14 @@ export default function AdminDashboard() {
   }
   const [selectedUser, setSelectedUser] = useState(null)
   const [selectedRide, setSelectedRide] = useState(null)
+  const [extras, setExtras] = useState(null)   // per user: ride counts, push on/off, exact pins (27_admin_messages_popups.sql)
+  // Back (the ← button and the phone's own Back) goes one step up: user → list → the screen it was opened from.
+  const mainTab = useRef('apps')
+  useEffect(() => { if (['overview', 'apps'].includes(tab)) mainTab.current = tab }, [tab])
+  const inApp = !['overview', 'apps'].includes(tab)
+  useBackClose(inApp, () => setTab(mainTab.current))
+  useBackClose(!!selectedRide, () => setSelectedRide(null))
+  useBackClose(!!selectedUser, () => setSelectedUser(null))
   const [rideFilter, setRideFilter] = useState('all')
   const [rideCity, setRideCity] = useState('all')
   const [safetyView, setSafetyView] = useState('fraud')
@@ -163,8 +183,10 @@ export default function AdminDashboard() {
       const ov = ovRes.error ? null : ovRes.data
       setRevenueError(ovRes.error ? (ovRes.error.message || 'unknown error') : null)
 
+      // Exact per-user counts from the database (the ride list here stops at 1,000 rows, and profiles.total_rides_* is never updated).
+      supabase.rpc('admin_users_extra').then(({ data, error }) => setExtras(error ? null : data))
       // Health check runs beside everything else; the Overview must not wait for it.
-      supabase.rpc('admin_health_check').then(({ data, error }) => setHealth(error || !data ? { error: error?.message || 'No data returned' } : data))
+      loadHealth().then(setHealth)
 
       const okBookings = bookingsData.filter(b => ['confirmed', 'completed'].includes(b.status))
       const cancelledBookings = bookingsData.filter(b => b.status === 'cancelled')
@@ -290,26 +312,18 @@ export default function AdminDashboard() {
     alert(`✅ ${u.full_name || u.email} deleted successfully.`)
   }
 
+  // Signed up more than 7 days ago and never finished setup. (This used to delete a fixed list of 10 old
+  // account IDs, whoever they belonged to by then.)
+  const ghostUsers = users.filter(u => 'onboarding_complete' in u && !u.onboarding_complete && !u.is_admin && Date.now() - new Date(u.created_at) > 7 * 86400000)
   async function cleanGhostUsers() {
-    if (!confirm('Delete all ghost users (signed up but never completed onboarding)?')) return
-    const ghostIds = [
-      'ea5f8ef9-2664-4d30-a988-c40bd81d7ce5',
-      'fca62624-773a-409d-a9a5-dd1cc53ebe84',
-      '24d1cf7d-8ff6-4177-9594-afd640481bee',
-      'c06a9023-d6d2-42b4-a19a-752caeafe5bf',
-      '50be6e8c-a540-4d92-8a39-26b1c8f1a75d',
-      '0f167530-36f5-44fd-a5cd-4aec94875e88',
-      '4260ac85-c36f-4afe-aff5-7ef199371d6b',
-      '90146f23-8833-4777-aa07-5d7674c8cb21',
-      'd3ecd24f-6039-4512-8174-6427cef7abd9',
-      'a2a38884-76a0-4de1-8973-9ea1d59d47f4',
-    ]
+    if (!confirm(`Delete ${ghostUsers.length} account${ghostUsers.length === 1 ? '' : 's'} that signed up over 7 days ago and never finished setup?\n\n${ghostUsers.slice(0, 15).map(u => u.full_name || u.email || u.id).join('\n')}${ghostUsers.length > 15 ? `\n+ ${ghostUsers.length - 15} more` : ''}\n\nThis cannot be undone.`)) return
     let deleted = 0
-    for (const id of ghostIds) {
-      const { error } = await supabase.functions.invoke('delete-user', { body: { user_id: id } })
-      if (!error) deleted++
+    for (const g of ghostUsers) {
+      const { data, error } = await supabase.functions.invoke('delete-user', { body: { user_id: g.id } })
+      if (!error && data?.success !== false) deleted++
     }
-    alert(`✅ Cleaned ${deleted}/${ghostIds.length} ghost accounts`)
+    logAdmin('clean_ghost_users', null, { deleted, of: ghostUsers.length })
+    alert(`✅ Deleted ${deleted} of ${ghostUsers.length} unfinished accounts`)
     fetchAll()
   }
 
@@ -358,7 +372,7 @@ export default function AdminDashboard() {
     const vNumber = r.vehicle_number || r.profiles?.vehicle_number || ''
     const vehicleLine = vModel || vNumber ? `\n🚘 Vehicle: ${vModel}${vNumber ? ` (${vNumber})` : ''}` : ''
     const bookLink = r.ride_code ? `https://app.carpoolkaro.com/r/${r.ride_code}` : 'https://app.carpoolkaro.com'
-    const msg = `🚗 Carpool Available — ${dateStr}\n\n🕘 Ride Time: ${timeStr}\n👤 Name: ${r.profiles?.full_name || ''}${vehicleLine}\n\n📍 From: ${r.from_location}\n📍 To: ${r.to_location}\n${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}💰 Fare: ₹${r.fare} per seat\n💺 Seats Available: ${r.seats_available}\n\n🔗 Book this ride: ${bookLink}`
+    const msg = `🚗 Carpool Available — ${dateStr}\n\n🕘 Ride Time: ${timeStr}\n👤 Name: ${r.profiles?.full_name || ''}${vehicleLine}\n\n📍 From: ${r.from_location}\n📍 To: ${r.to_location}\n${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}${pointsText(r)}💰 Fare: ₹${r.fare} per seat\n💺 Seats Available: ${r.seats_available}\n\n🔗 Book this ride: ${bookLink}`
     window.open(`https://wa.me/?text=${encodeURIComponent(msg)}`, '_blank')
   }
 
@@ -380,7 +394,7 @@ export default function AdminDashboard() {
       u.full_name || '', u.email || '', u.phone || '',
       u.role || '', u.is_verified ? 'Yes' : 'No',
       Math.round((wallets[u.id] || 0) / 100),
-      u.total_rides_given || 0, u.total_rides_taken || 0,
+      givenOf(u), takenOf(u),
       Number(u.avg_rating || 0).toFixed(1),
       u.referral_code || '', u.referred_by || '',
       new Date(u.created_at).toLocaleDateString('en-IN'),
@@ -415,6 +429,11 @@ export default function AdminDashboard() {
     a.click()
   }
 
+  // Real ride counts. Until 27_admin_messages_popups.sql is run these fall back to the loaded rides and bookings.
+  const givenOf = (u) => extras?.[u.id]?.with_riders ?? new Set(bookings.filter(b => ['confirmed', 'completed'].includes(b.status) && rides.some(r => r.id === b.ride_id && r.driver_id === u.id)).map(b => b.ride_id)).size
+  const takenOf = (u) => (extras?.[u.id] ? extras[u.id].taken + extras[u.id].upcoming : bookings.filter(b => b.rider_id === u.id && ['confirmed', 'completed'].includes(b.status)).length)
+  const pinsOf = (u) => { const x = extras?.[u.id]; return !x ? null : !x.commute ? 'none' : x.home_pin && x.office_pin ? 'both' : x.home_pin || x.office_pin ? 'one' : 'no' }
+
   // Suspicious users detection
   const phoneGroups = {}
   users.forEach(u => { if (u.phone) phoneGroups[u.phone] = [...(phoneGroups[u.phone] || []), u.id] })
@@ -423,13 +442,13 @@ export default function AdminDashboard() {
   const suspiciousUsers = users.filter(u =>
     (u.cancellation_count || 0) >= 4 ||
     duplicatePhones.has(u.id) ||
-    ((wallets[u.id] || 0) > 50000 && (u.total_rides_given || 0) === 0 && (u.total_rides_taken || 0) === 0)
+    ((wallets[u.id] || 0) > 50000 && givenOf(u) === 0 && takenOf(u) === 0)
   ).map(u => ({
     ...u,
     flags: [
       (u.cancellation_count || 0) >= 4 ? `🚫 ${u.cancellation_count} cancellations` : null,
       duplicatePhones.has(u.id) ? '📱 Duplicate phone' : null,
-      ((wallets[u.id] || 0) > 50000 && !u.total_rides_given && !u.total_rides_taken) ? '💰 High wallet, no rides' : null,
+      ((wallets[u.id] || 0) > 50000 && !givenOf(u) && !takenOf(u)) ? '💰 High wallet, no rides' : null,
     ].filter(Boolean)
   }))
 
@@ -456,7 +475,13 @@ export default function AdminDashboard() {
       if (userFilter === 'active_month') return u.last_seen_at && new Date(u.last_seen_at) > monthAgo
       if (userFilter === 'dormant') return !u.last_seen_at || new Date(u.last_seen_at) <= monthAgo
       if (userFilter === 'low_balance') return (wallets[u.id] || 0) < 500
-      if (userFilter === 'no_rides') return (u.total_rides_given || 0) === 0 && (u.total_rides_taken || 0) === 0
+      if (userFilter === 'no_rides') return givenOf(u) === 0 && takenOf(u) === 0
+      if (userFilter === 'work_verified') return u.work_email_verified
+      if (userFilter === 'pins_set') return pinsOf(u) === 'both'
+      if (userFilter === 'pins_missing') return ['no', 'one'].includes(pinsOf(u))
+      if (userFilter === 'no_commute') return pinsOf(u) === 'none'
+      if (userFilter === 'push_on') return extras?.[u.id]?.push === true
+      if (userFilter === 'push_off') return extras?.[u.id]?.push === false
       if (userFilter === 'referred') return !!u.referred_by
       if (userFilter === 'ios') return u.platform === 'ios'
       if (userFilter === 'android') return u.platform === 'android'
@@ -472,7 +497,7 @@ export default function AdminDashboard() {
       if (userSort === 'last_seen') return new Date(b.last_seen_at || 0) - new Date(a.last_seen_at || 0)
       if (userSort === 'balance_desc') return (wallets[b.id] || 0) - (wallets[a.id] || 0)
       if (userSort === 'balance_asc') return (wallets[a.id] || 0) - (wallets[b.id] || 0)
-      if (userSort === 'rides_desc') return (b.total_rides_given || 0) - (a.total_rides_given || 0)
+      if (userSort === 'rides_desc') return givenOf(b) - givenOf(a)
       if (userSort === 'cancellations_desc') return (b.cancellation_count || 0) - (a.cancellation_count || 0)
       if (userSort === 'referrals_desc') return (b.referral_count || 0) - (a.referral_count || 0)
       return 0
@@ -488,15 +513,6 @@ export default function AdminDashboard() {
     fontWeight: tab === v ? 700 : 400, fontSize: 12,
   })
 
-  const QUICK_NOTES = [
-    '🎁 New Year Bonus',
-    '🎉 Festive Bonus',
-    '🙏 Compensation for issue',
-    '🚀 Early adopter reward',
-    '🎯 Referral makeup bonus',
-    '💝 Thank you gift',
-  ]
-
   const BROADCAST_TEMPLATES = [
     { title: '🚗 New Routes Available!', msg: 'New carpool routes are available in your area. Check the app for rides near you!' },
     { title: '🎉 Weekend Offer!', msg: 'Post or book a ride this weekend and earn bonus wallet credits. Happy carpooling!' },
@@ -505,374 +521,13 @@ export default function AdminDashboard() {
     { title: '⭐ Rate Your Rides', msg: 'Have you rated your recent co-riders? Good ratings build trust in our community!' },
   ]
 
-  function UserDetailPanel({ u }) {
-    // Local state — keeps input focused (was remounting when state lived in parent)
-    const [topupAmount, setTopupAmount] = useState('')
-    const [topupNote, setTopupNote] = useState('')
-    const [topupLoading, setTopupLoading] = useState(false)
-    const [proDate, setProDate] = useState('2026-12-31')
-    const [proLoading, setProLoading] = useState(false)
-    const [txns, setTxns] = useState(null)   // wallet transaction history
-    const [commute, setCommute] = useState(undefined)   // undefined = loading, null = none
-    const [panelView, setPanelView] = useState('main')  // 'main' | 'recharge' | 'transactions'
-
-    // Load this user's full wallet transaction history + saved commute when the panel opens.
-    useEffect(() => {
-      if (!u?.id) return
-      setPanelView('main')
-      setCommute(undefined)
-      supabase.from('commute_schedules').select('*').eq('user_id', u.id).maybeSingle()
-        .then(({ data }) => setCommute(data || null))
-      supabase.from('wallet_transactions')
-        .select('*')
-        .eq('user_id', u.id)
-        .order('created_at', { ascending: false })
-        .limit(100)
-        .then(({ data }) => setTxns(data || []))
-    }, [u?.id])
-
-    // Grant this user Pro until a chosen date, right from their panel.
-    async function grantProToUser(dateStr) {
-      if (!u || !dateStr) return
-      if (!confirm(`Grant Pro to ${u.full_name || u.email} until ${new Date(dateStr).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'})}?`)) return
-      setProLoading(true)
-      const expires = new Date(dateStr + 'T23:59:59').toISOString()
-      const { error } = await supabase.rpc('admin_set_subscription', { p_user_id: u.id, p_expires_at: expires })
-      const data = error ? null : [{ id: u.id }]
-      setProLoading(false)
-      if (error || !data?.length) { alert('Could not grant Pro. Check the admin profile-update policy.'); return }
-      await supabase.from('notifications').insert({
-        user_id: u.id, title: '⭐ You got Pro!',
-        message: `You've been given free CarpoolKaro Pro until ${new Date(dateStr).toLocaleDateString('en-IN',{day:'numeric',month:'short',year:'numeric'})}. Enjoy zero platform fees!`,
-        type: 'booking', is_read: false,
-      })
-      u.subscription_expires_at = expires
-      logAdmin('grant_pro', u.id, { until: expires })
-      alert(`✅ ${u.full_name} now has Pro until ${new Date(dateStr).toLocaleDateString('en-IN',{day:'numeric',month:'short'})}`)
-    }
-    async function revokeProFromUser() {
-      if (!u || !confirm(`Revoke Pro from ${u.full_name}?`)) return
-      const yesterday = new Date(Date.now() - 86400000).toISOString()
-      const { error } = await supabase.rpc('admin_set_subscription', { p_user_id: u.id, p_expires_at: yesterday })
-      const data = error ? null : [{ id: u.id }]
-      if (error || !data?.length) { alert('Could not revoke.'); return }
-      u.subscription_expires_at = yesterday
-      logAdmin('revoke_pro', u.id, {})
-      alert('Pro revoked')
-    }
-
-    async function handleTopup() {
-      if (!u || !topupAmount || !topupNote) return
-      const rupees = parseFloat(topupAmount)
-      const amt = Math.round(rupees * 100)
-      if (isNaN(amt) || amt <= 0) return alert('Enter a valid amount')
-      if (rupees > 10000) return alert('₹10,000 is the max for a single credit. Split it if that is really intended.')
-      if (!confirm(`Add ₹${rupees.toFixed(0)} to ${u.full_name || u.email}'s wallet?\n\nNote: ${topupNote}${rupees >= 1000 ? '\n\n⚠️ That is a large amount — double-check before confirming.' : ''}`)) return
-      setTopupLoading(true)
-      const { error: creditErr } = await supabase.rpc('admin_credit_wallet', {
-        p_user_id: u.id,
-        p_amount: amt,
-        p_description: topupNote,
-      })
-      if (creditErr) { setTopupLoading(false); alert('Could not credit the wallet: ' + creditErr.message); return }
-      logAdmin('wallet_credit', u.id, { amount_rupees: rupees, note: topupNote })
-      await supabase.from('notifications').insert({
-        user_id: u.id,
-        title: '💰 Wallet Credited!',
-        message: `₹${parseFloat(topupAmount).toFixed(0)} added to your wallet. Note: ${topupNote}`,
-        type: 'booking', is_read: false,
-      })
-      setWallets(prev => ({ ...prev, [u.id]: (prev[u.id] || 0) + amt }))
-      const addedAmt = parseFloat(topupAmount).toFixed(0)
-      setTopupAmount(''); setTopupNote('')
-      setTopupLoading(false)
-      alert(`✅ ₹${addedAmt} added to ${u.full_name}'s wallet!`)
-    }
-
-    return (
-      <div onClick={() => setSelectedUser(null)} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.85)', zIndex: 200, display: 'flex', alignItems: 'flex-end' }}>
-        <div onClick={e => e.stopPropagation()} style={{ background: '#111', borderRadius: '20px 20px 0 0', padding: 20, width: '100%', maxWidth: 480, margin: '0 auto', maxHeight: '90vh', overflowY: 'auto' }}>
-          <div style={{ width: 40, height: 4, background: '#333', borderRadius: 2, margin: '0 auto 20px' }} />
-
-          <div style={{ textAlign: 'center', marginBottom: 16 }}>
-            {u.avatar_url ? (
-              <img src={u.avatar_url} onClick={() => setViewAdminPhoto(u.avatar_url)} style={{ width: 80, height: 80, borderRadius: '50%', objectFit: 'cover', cursor: 'pointer', marginBottom: 10 }} />
-            ) : (
-              <div style={{ width: 80, height: 80, borderRadius: '50%', background: '#222', color: '#facc15', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, fontSize: 28, margin: '0 auto 10px' }}>
-                {u.full_name?.[0]?.toUpperCase() || '?'}
-              </div>
-            )}
-            <div style={{ fontWeight: 800, fontSize: 18 }}>{u.full_name || 'No name'}</div>
-            <div style={{ color: '#666', fontSize: 12, marginTop: 2 }}>{u.email}</div>
-            <div style={{ display: 'flex', gap: 6, justifyContent: 'center', marginTop: 8, flexWrap: 'wrap' }}>
-              {u.is_verified && <span style={{ background: '#1d4ed8', color: '#fff', fontSize: 10, padding: '3px 8px', borderRadius: 10, fontWeight: 700 }}>✓ Verified</span>}
-              {u.work_email_verified && <span style={{ background: '#7c3aed', color: '#fff', fontSize: 10, padding: '3px 8px', borderRadius: 10, fontWeight: 700 }}>🏢 Work</span>}
-              {u.is_admin && <span style={{ background: '#facc15', color: '#111', fontSize: 10, padding: '3px 8px', borderRadius: 10, fontWeight: 700 }}>👑 Admin</span>}
-              {suspiciousUsers.find(s => s.id === u.id) && <span style={{ background: '#7f1d1d', color: '#fca5a5', fontSize: 10, padding: '3px 8px', borderRadius: 10, fontWeight: 700 }}>⚠️ Flagged</span>}
-              {u.banned && <span style={{ background: '#450a0a', color: '#fecaca', fontSize: 10, padding: '3px 8px', borderRadius: 10, fontWeight: 700, border: '1px solid #7f1d1d' }}>🚫 Banned</span>}
-            </div>
-          </div>
-
-          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 8, marginBottom: 14 }}>
-            {[
-              ['🧑‍💼 Role', ROLE_META[u.role]?.long || '— not set'],
-              ['📱 Phone', u.phone || '—'],
-              ['💰 Wallet', `₹${Math.round((wallets[u.id] || 0) / 100)}`],
-              // Counted live from the loaded rides/bookings. profiles.total_rides_* were
-              // never incremented by the app (nothing marked rides completed), so they read 0.
-              ['🚗 Rides given', (() => {
-                const mine = rides.filter(r => r.driver_id === u.id && r.status !== 'cancelled')
-                const done = mine.filter(r => r.status === 'completed').length
-                const withPax = new Set(bookings.filter(b => ['confirmed', 'completed'].includes(b.status) && mine.some(r => r.id === b.ride_id)).map(b => b.ride_id)).size
-                return `${done} done · ${withPax} with riders · ${mine.length} posted`
-              })()],
-              ['🙋 Rides taken', (() => {
-                const mine = bookings.filter(b => b.rider_id === u.id)
-                const done = mine.filter(b => b.status === 'completed').length
-                const conf = mine.filter(b => b.status === 'confirmed').length
-                const pend = mine.filter(b => b.status === 'pending').length
-                return `${done} done · ${conf} upcoming${pend ? ` · ${pend} pending` : ''}`
-              })()],
-              ['⭐ Rating', Number(u.avg_rating || 0).toFixed(1)],
-              ['🎁 Referral code', u.referral_code || '—'],
-              ['🚘 Vehicle', `${u.vehicle_model || '—'}${u.vehicle_number ? ' · ' + u.vehicle_number : ''}`],
-              ['📲 Device', platformText(u)],
-              ['💳 UPI', u.upi_id || '—'],
-              ['🏙️ City', u.city || 'Hyderabad'],
-            ].map(([k, v]) => (
-              <div key={k} style={{ background: '#1a1a1a', borderRadius: 8, padding: '8px 10px' }}>
-                <div style={{ fontSize: 10, color: '#666' }}>{k}</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: '#fff', marginTop: 2 }}>{v}</div>
-              </div>
-            ))}
-          </div> 
-
-          {/* Saved daily commute */}
-          <div style={{ background: '#1a1a1a', borderRadius: 8, padding: '8px 12px', marginBottom: 10, border: `1px solid ${commute ? '#333' : '#3f1d1d'}` }}>
-            <div style={{ fontSize: 10, color: '#888' }}>🗺️ DAILY COMMUTE</div>
-            {commute === undefined ? (
-              <div style={{ fontSize: 12, color: '#555', marginTop: 2 }}>Loading…</div>
-            ) : commute ? (
-              <>
-                <div style={{ fontSize: 13, color: '#fff', fontWeight: 600, marginTop: 2 }}>
-                  {commute.home_label}{commute.home_custom ? ' ✏️' : ''} → {commute.office_label}{commute.office_custom ? ' ✏️' : ''}
-                </div>
-                <div style={{ fontSize: 11, color: '#888', marginTop: 2 }}>
-                  🌅 {fmtHHMM(commute.morning_time)} · 🌆 {fmtHHMM(commute.evening_time)} · days {(commute.working_days || []).map(d => ['','M','T','W','T','F','S','S'][d]).join('')}
-                  {(u.role === 'driver' || u.role === 'both') ? ` · 💺 ${commute.seats_offered ?? '—'} · ₹${commute.usual_fare ?? '—'} · auto-post ${commute.auto_post ? 'ON' : 'off'}` : ''}
-                </div>
-              </>
-            ) : (
-              <div style={{ fontSize: 12, color: '#f87171', marginTop: 2 }}>Not filled yet</div>
-            )}
-          </div>
-
-          {u.work_email && (
-            <div style={{ background: '#0a2e1a', borderRadius: 8, padding: '8px 12px', marginBottom: 10, border: '1px solid #166534' }}>
-              <div style={{ fontSize: 10, color: '#16a34a' }}>🏢 VERIFIED WORK EMAIL</div>
-              <div style={{ fontSize: 13, color: '#4ade80', fontWeight: 600, marginTop: 2 }}>{u.work_email}</div>
-            </div>
-          )}
-
-          {u.emergency_contact_phone && (
-            <div style={{ background: '#2a0a0a', borderRadius: 8, padding: '8px 12px', marginBottom: 10, border: '1px solid #7f1d1d' }}>
-              <div style={{ fontSize: 10, color: '#f87171' }}>🆘 EMERGENCY CONTACT</div>
-              <div style={{ fontSize: 13, color: '#fca5a5', fontWeight: 600, marginTop: 2 }}>{u.emergency_contact_name} · {u.emergency_contact_phone}</div>
-            </div>
-          )}
-
-          {u.referred_by && (
-            <div style={{ background: '#1a1a1a', borderRadius: 8, padding: '8px 12px', marginBottom: 10 }}>
-              <div style={{ fontSize: 10, color: '#888' }}>🎁 REFERRED BY CODE</div>
-              <div style={{ fontSize: 13, color: '#facc15', fontWeight: 700, marginTop: 2 }}>{u.referred_by} → {users.find(x => x.referral_code === u.referred_by)?.full_name || 'Unknown'}</div>
-            </div>
-          )}
-
-          {/* Suspicious flags */}
-          {suspiciousUsers.find(s => s.id === u.id) && (
-            <div style={{ background: '#2a0a0a', borderRadius: 8, padding: '10px 12px', marginBottom: 10, border: '1px solid #7f1d1d' }}>
-              <div style={{ fontSize: 10, color: '#f87171', fontWeight: 700, marginBottom: 6 }}>⚠️ FRAUD FLAGS</div>
-              {suspiciousUsers.find(s => s.id === u.id)?.flags.map(f => (
-                <div key={f} style={{ fontSize: 12, color: '#fca5a5', marginBottom: 3 }}>• {f}</div>
-              ))}
-            </div>
-          )}
-
-          <div style={{ color: '#444', fontSize: 11, textAlign: 'center', marginBottom: 16 }}>
-            Member since {new Date(u.created_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' })}
-          </div>
-
-          {/* Wallet Top-up — full focused view */}
-          {panelView === 'recharge' && (
-          <>
-          <button onClick={() => setPanelView('main')} style={{ background: 'none', border: 'none', color: '#facc15', fontSize: 13, fontWeight: 700, cursor: 'pointer', marginBottom: 12, padding: 0 }}>‹ Back to user</button>
-          <div style={{ background: '#0a1a0a', borderRadius: 12, padding: 14, marginBottom: 12, border: '1px solid #166534' }}>
-            <div style={{ fontWeight: 700, fontSize: 13, color: '#4ade80', marginBottom: 10 }}>💰 Add Wallet Credit</div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-              {[10, 20, 50, 100].map(amt => (
-                <button key={amt} onClick={() => setTopupAmount(String(amt))} style={{
-                  padding: '5px 12px', borderRadius: 8, border: topupAmount === String(amt) ? '2px solid #4ade80' : '1px solid #333',
-                  background: topupAmount === String(amt) ? '#052e16' : '#111', color: '#fff', fontSize: 12, cursor: 'pointer'
-                }}>₹{amt}</button>
-              ))}
-              <input value={topupAmount} onChange={e => setTopupAmount(e.target.value)} placeholder="Custom ₹"
-                style={{ width: 80, padding: '5px 8px', borderRadius: 8, border: '1px solid #333', background: '#111', color: '#fff', fontSize: 12 }} />
-            </div>
-            <div style={{ fontSize: 11, color: '#666', marginBottom: 6 }}>Quick notes:</div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 8 }}>
-              {QUICK_NOTES.map(n => (
-                <button key={n} onClick={() => setTopupNote(n)} style={{
-                  padding: '4px 8px', borderRadius: 8, border: topupNote === n ? '2px solid #4ade80' : '1px solid #333',
-                  background: topupNote === n ? '#052e16' : '#111', color: '#aaa', fontSize: 10, cursor: 'pointer'
-                }}>{n}</button>
-              ))}
-            </div>
-            <input value={topupNote} onChange={e => setTopupNote(e.target.value)} placeholder="Or type a custom note..."
-              style={{ width: '100%', padding: '8px 10px', borderRadius: 8, border: '1px solid #333', background: '#111', color: '#fff', fontSize: 12, marginBottom: 10, boxSizing: 'border-box' }} />
-            <button onClick={handleTopup} disabled={topupLoading || !topupAmount || !topupNote} style={{
-              width: '100%', padding: 10, borderRadius: 10, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 13,
-              background: (!topupAmount || !topupNote) ? '#333' : '#16a34a', color: '#fff',
-            }}>
-              {topupLoading ? 'Adding...' : `✓ Add ₹${topupAmount || '0'} to Wallet`}
-            </button>
-          </div>
-          </>
-          )}
-
-          {/* Main view: two focused entry buttons + actions + Pro */}
-          {panelView === 'main' && (<>
-          <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-            <button onClick={() => setPanelView('recharge')} style={{ flex: 1, padding: 14, borderRadius: 12, border: '1px solid #166534', background: '#0a1a0a', color: '#4ade80', fontSize: 13, fontWeight: 800, cursor: 'pointer' }}>
-              💰 Recharge
-            </button>
-            <button onClick={() => setPanelView('transactions')} style={{ flex: 1, padding: 14, borderRadius: 12, border: '1px solid #333', background: '#111', color: '#facc15', fontSize: 13, fontWeight: 800, cursor: 'pointer' }}>
-              💳 Transactions {txns ? `(${txns.length})` : ''}
-            </button>
-          </div>
-
-          {/* Action buttons */}
-          <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-            <button onClick={() => toggleVerified(u.id, u.is_verified)} style={{
-              flex: 1, padding: 12, borderRadius: 10, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 13,
-              background: u.is_verified ? '#333' : '#1d4ed8', color: '#fff',
-            }}>
-              {u.is_verified ? '✕ Unverify' : '✓ Verify'}
-            </button>
-            {!u.is_admin && (
-              <button onClick={() => banUser(u, !u.banned)} style={{
-                flex: 1, padding: 12, borderRadius: 10, border: 'none', cursor: 'pointer', fontWeight: 700, fontSize: 13,
-                background: u.banned ? '#166534' : '#78350f', color: u.banned ? '#bbf7d0' : '#fed7aa',
-              }}>
-                {u.banned ? '✓ Unban' : '🚫 Ban'}
-              </button>
-            )}
-          </div>
-          {!u.is_admin && (
-            <div style={{ display: 'flex', gap: 8, marginBottom: 8 }}>
-              <button onClick={() => deleteUser(u)} style={{
-                flex: 1, padding: 10, borderRadius: 10, border: '1px solid #7f1d1d', cursor: 'pointer', fontWeight: 700, fontSize: 12,
-                background: 'transparent', color: '#b91c1c',
-              }}>
-                🗑️ Delete permanently (irreversible)
-              </button>
-            </div>
-          )}
-          {/* ── Pro subscription control ── */}
-          <div style={{ marginTop: 18, background: '#1e1b4b', borderRadius: 12, padding: 14, border: '1px solid #4f46e5' }}>
-            {(() => {
-              const isPro = u.subscription_expires_at && new Date(u.subscription_expires_at) > new Date()
-              return (
-                <>
-                  <div style={{ fontSize: 13, fontWeight: 800, color: '#c7d2fe', marginBottom: 6 }}>
-                    ⭐ Pro Subscription {isPro && <span style={{ color: '#4ade80', fontSize: 11 }}>· Active</span>}
-                  </div>
-                  {isPro && (
-                    <div style={{ fontSize: 11, color: '#a5b4fc', marginBottom: 8 }}>
-                      Expires {new Date(u.subscription_expires_at).toLocaleDateString('en-IN', { day:'numeric', month:'short', year:'numeric' })}
-                    </div>
-                  )}
-                  <div style={{ display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8 }}>
-                    <input type="date" value={proDate} onChange={e => setProDate(e.target.value)}
-                      style={{ flex: 1, padding: '8px 10px', borderRadius: 8, border: '1px solid #4f46e5', background: '#111', color: '#fff', fontSize: 12 }} />
-                    <button onClick={() => grantProToUser(proDate)} disabled={proLoading}
-                      style={{ padding: '9px 14px', background: '#facc15', color: '#111', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap' }}>
-                      {proLoading ? '…' : 'Grant Pro'}
-                    </button>
-                  </div>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button onClick={() => grantProToUser(new Date(Date.now() + 30*86400000).toISOString().split('T')[0])}
-                      style={{ flex: 1, padding: '7px', background: '#111', color: '#facc15', border: '1px solid #4f46e5', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>
-                      +30 days
-                    </button>
-                    {isPro && (
-                      <button onClick={revokeProFromUser}
-                        style={{ flex: 1, padding: '7px', background: '#7f1d1d', color: '#fca5a5', border: 'none', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>
-                        Revoke
-                      </button>
-                    )}
-                  </div>
-                </>
-              )
-            })()}
-          </div>
-          </>)}
-
-          {/* ── Wallet transaction history — full focused view ── */}
-          {panelView === 'transactions' && (
-          <div style={{ marginTop: 4, marginBottom: 14 }}>
-            <button onClick={() => setPanelView('main')} style={{ background: 'none', border: 'none', color: '#facc15', fontSize: 13, fontWeight: 700, cursor: 'pointer', marginBottom: 12, padding: 0 }}>‹ Back to user</button>
-            <div style={{ fontSize: 13, fontWeight: 800, color: '#facc15', marginBottom: 8 }}>
-              💳 Transaction History {txns ? `(${txns.length})` : ''}
-            </div>
-            {txns === null ? (
-              <div style={{ color: '#666', fontSize: 12, padding: 10 }}>Loading…</div>
-            ) : txns.length === 0 ? (
-              <div style={{ color: '#666', fontSize: 12, padding: 10, textAlign: 'center' }}>No transactions yet</div>
-            ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {txns.map(t => {
-                  const credit = t.amount > 0
-                  const label = {
-                    recharge: '➕ Wallet recharge',
-                    booking_fee: '➖ Booking fee (₹2)',
-                    posting_fee: '➖ Posting fee (₹2)',
-                    refund_cancel: '↩️ Cancellation refund',
-                    subscription: '⭐ Subscription',
-                    admin_credit: '🎁 Admin credit',
-                  }[t.type] || t.type
-                  return (
-                    <div key={t.id} style={{ background: '#1a1a1a', border: '1px solid #222', borderRadius: 8, padding: '8px 10px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <div style={{ minWidth: 0 }}>
-                        <div style={{ fontSize: 12, fontWeight: 600, color: '#ddd' }}>{label}</div>
-                        {t.description && <div style={{ fontSize: 10, color: '#666', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{t.description}</div>}
-                        <div style={{ fontSize: 10, color: '#555', marginTop: 1 }}>{new Date(t.created_at).toLocaleString('en-IN', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' })}</div>
-                      </div>
-                      <div style={{ fontSize: 14, fontWeight: 800, color: credit ? '#4ade80' : '#f87171', flexShrink: 0 }}>
-                        {credit ? '+' : ''}₹{Math.abs(t.amount / 100).toFixed(0)}
-                      </div>
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-          )}
-
-          <button onClick={() => setSelectedUser(null)} style={{ width: '100%', padding: 10, background: 'none', border: '1px solid #333', borderRadius: 10, color: '#666', fontSize: 13, cursor: 'pointer' }}>
-            Close
-          </button>
-        </div>
-      </div>
-    )
-  }
-
   return (
     <>
     <div style={{ minHeight: '100vh', background: '#0a0a0a', color: '#fff', paddingBottom: 40 }}>
       {/* Header */}
       <div style={{ background: '#111', padding: '20px 16px 16px', borderBottom: '1px solid #222', position: 'sticky', top: 0, zIndex: 50 }}>
         <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 16 }}>
-          <button onClick={() => navigate('/')} style={{ background: 'none', border: 'none', color: '#fff', fontSize: 20, cursor: 'pointer' }}>←</button>
+          <button onClick={() => (inApp ? setTab(mainTab.current) : navigate('/'))} aria-label="Back" style={{ background: 'none', border: 'none', color: '#fff', fontSize: 22, cursor: 'pointer', padding: '6px 10px 6px 0' }}>←</button>
           <div>
             <div style={{ fontWeight: 800, fontSize: 20 }}>⚙️ Admin Dashboard</div>
             <div style={{ color: '#666', fontSize: 11 }}>CarpoolKaro Control Panel</div>
@@ -901,7 +556,7 @@ export default function AdminDashboard() {
           }}>⚙️ Apps</button>
           {!['overview','apps'].includes(tab) && (
             <span style={{ padding: '7px 14px', borderRadius: 20, background: '#1a1a1a', color: '#facc15', fontSize: 11, fontWeight: 700, border: '1px solid #facc1544' }}>
-              {{'users':'👥 Users','suspicious':'🛡️ Safety','rides':'🚗 Rides & Bookings','bookings':'🎫 Bookings','broadcast':'📢 Broadcast','reports':'🚨 Reports','feedback':'💡 Feedback','revenue':'💰 Revenue','recharges':'💳 Recharges','cities':'🏙️ Cities','ratings':'⭐ Ratings','health':'🩺 Health','referrals':'🎁 Referrals','notify':'📢 Send Notification','subs':'⭐ Subscriptions','live':'🔴 Live Rides','payouts':'💸 Payouts','pending':'⏳ Pending Requests','popup':'🖼️ Home Popup','commutes':'🗺️ Commutes','unpaid':'🧾 Unpaid Fares','audit':'📜 Audit Log','version':'⚙️ App Version'}[tab]}
+              {APP_NAMES[tab] || tab}
             </span>
           )}
         </div>
@@ -919,7 +574,7 @@ export default function AdminDashboard() {
                   {[
                     ['👥', 'Total Users', stats.totalUsers, '#2563eb', () => { setUserFilter('all'); switchTab('users') }],
                     ['✅', 'Verified', stats.verifiedUsers, '#16a34a', () => { setUserFilter('verified'); switchTab('users') }],
-                    ['🏢', 'Work Verified', stats.workVerifiedUsers, '#7c3aed', () => { setUserFilter('all'); switchTab('users') }],
+                    ['🏢', 'Work Verified', stats.workVerifiedUsers, '#7c3aed', () => { setUserFilter('work_verified'); switchTab('users') }],
                     ['🚗', 'Active Rides', stats.activeRides, '#d97706', () => { setRideCity('all'); setRideFilter('upcoming'); switchTab('rides') }],
                     ['🎫', 'Bookings', stats.totalBookings, '#0891b2', () => { setRideCity('all'); setRideFilter('bookings'); switchTab('rides') }],
                     ['💰', 'Revenue (₹)', stats.totalRevenue == null ? '—' : money(stats.totalRevenue), '#16a34a', () => switchTab('revenue')],
@@ -1076,43 +731,42 @@ export default function AdminDashboard() {
             {/* APPS TAB — feature grid */}
             {(tab === 'apps') && (
               <div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
-                {[
-                  ['health',    '🩺', 'Health',    healthSummary(health).short,  healthSummary(health).color],
-                  ['users',     '👥', 'Users',     `${stats?.totalUsers ?? users.length} total`,    '#2563eb'],
-                  ['suspicious','🛡️', 'Safety',    (suspiciousUsers.length + reports.length) > 0 ? `${suspiciousUsers.length + reports.length} to review` : 'Clean', '#ef4444'],
-                  ['rides',     '🚗', 'Rides & Bookings', 'All rides + bookings',  '#d97706'],
-                  ['pending',   '⏳', 'Pending Requests', stats?.pendingRequests ? `${stats.pendingRequests} waiting` : 'None waiting', '#f97316'],
-                  ['notify',    '📢', 'Send Notification', 'Message users',       '#7c3aed'],
-                  ['popup',     '🖼️', 'Home Popup', 'Image on Home screen',      '#ec4899'],
-                  ['commutes',  '🗺️', 'Commutes',  'Where users travel',        '#14b8a6'],
-                  ['feedback',  '💡', 'Feedback',  feedbackList.filter(f=>f.status==='open').length > 0 ? `${feedbackList.filter(f=>f.status==='open').length} new` : 'All done', '#16a34a'],
-                  ['subs',      '⭐', 'Subscriptions', 'Pro members',           '#f59e0b'],
-                  ['recharges', '💳', 'Recharges', 'Wallet top-ups',           '#22c55e'],
-                  ['revenue',   '💰', 'Revenue',   'Earnings',                 '#facc15'],
-                  ['cities',    '🏙️', 'Cities',    '6 cities',                 '#06b6d4'],
-                  ['ratings',   '⭐', 'Ratings',   'Trust',                    '#f59e0b'],
-                  ['referrals', '🎁', 'Referrals', 'Growth',                   '#a855f7'],
-                  ['payouts',   '💸', 'Payouts',   'Driver earnings',          '#06b6d4'],
-                  ['unpaid',    '🧾', 'Unpaid Fares', 'Owed on past rides',    '#ef4444'],
-                  ['audit',     '📜', 'Audit Log', 'Admin actions',            '#64748b'],
-                  ['version',   '⚙️', 'Version',   'App control',              '#6366f1'],
-                ].map(([v, icon, label, sub, color]) => (
-                  <button key={v} onClick={() => switchTab(v)} style={{
-                    background: '#1a1a1a', border: `1px solid ${color}44`,
-                    borderRadius: 12, padding: '16px 8px',
-                    display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 6,
-                    cursor: 'pointer',
-                  }}>
-                    <span style={{ fontSize: 26 }}>{icon}</span>
-                    <span style={{ fontSize: 12, fontWeight: 800, color: '#fff' }}>{label}</span>
-                    <span style={{ fontSize: 9, color: '#666', textAlign: 'center' }}>{sub}</span>
-                  </button>
-                ))}
-              </div>
-              <button onClick={cleanGhostUsers} style={{ width: '100%', background: '#1a0a0a', border: '1px solid #333', color: '#666', borderRadius: 10, padding: '10px', fontSize: 11, fontWeight: 700, cursor: 'pointer', marginTop: 12 }}>
-                🧹 Clean Ghost Users (signed up but never completed onboarding)
-              </button>
+              {(() => {
+                const h = healthSummary(health), safety = suspiciousUsers.length + reports.length, openFb = feedbackList.filter(f => f.status === 'open').length
+                // Second line of each tile: a live number where there is one. Coloured only when it needs you.
+                const info = {
+                  pending: stats?.pendingRequests ? [`${stats.pendingRequests} waiting`, '#fb923c'] : ['None waiting'],
+                  rides: [`${stats?.activeRides ?? 0} upcoming`],
+                  health: [h.short, h.problems.length ? h.color : null],
+                  users: [`${stats?.totalUsers ?? users.length} total`],
+                  commutes: ['Routes and exact spots'],
+                  suspicious: safety ? [`${safety} to review`, '#f87171'] : ['Clean'],
+                  feedback: openFb ? [`${openFb} new`, '#4ade80'] : ['All done'],
+                  ratings: ['Stars and comments'], referrals: ['Who invited whom'],
+                  digest: ['Every day, 8 PM'], notify: ['Message users now'], popup: ['Image and who saw it'],
+                  revenue: ['Razorpay money'], recharges: ['Wallet top-ups'], subs: ['Pro members'], unpaid: ['Not marked as paid'], payouts: ['Fares collected'],
+                  cities: ['What each city needs'], audit: ['Admin actions'], version: ['Banner, maintenance'],
+                }
+                return APP_GROUPS.map(([group, apps]) => (
+                  <div key={group} style={{ marginBottom: 18 }}>
+                    <div style={{ fontSize: 13, fontWeight: 800, color: '#facc15', margin: '0 2px 8px' }}>{group}</div>
+                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 8 }}>
+                      {apps.map(([v, icon, label]) => (
+                        <button key={v} onClick={() => switchTab(v)} style={{ background: '#1a1a1a', border: `1px solid ${info[v]?.[1] || '#2a2a2a'}`, borderRadius: 12, padding: '14px 6px', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 5, cursor: 'pointer' }}>
+                          <span style={{ fontSize: 24 }}>{icon}</span>
+                          <span style={{ fontSize: 12, fontWeight: 800, color: '#fff', lineHeight: 1.2 }}>{label}</span>
+                          <span style={{ fontSize: 10, color: info[v]?.[1] || '#888', textAlign: 'center', fontWeight: info[v]?.[1] ? 700 : 400 }}>{info[v]?.[0]}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))
+              })()}
+              {ghostUsers.length > 0 && (
+                <button onClick={cleanGhostUsers} style={{ width: '100%', background: '#1a0a0a', border: '1px solid #333', color: '#aaa', borderRadius: 10, padding: 12, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+                  🧹 Delete {ghostUsers.length} unfinished sign-up{ghostUsers.length === 1 ? '' : 's'} (older than 7 days)
+                </button>
+              )}
               </div>
             )}
 
@@ -1142,6 +796,12 @@ export default function AdminDashboard() {
                       ['active_week', '👁 Active this week'],
                       ['active_month', '📅 Active this month'],
                       ['dormant', '😴 Dormant (30d+)'],
+                      ['pins_set', '📍 Exact spots set'],
+                      ['pins_missing', '📍 Exact spots missing'],
+                      ['no_commute', '🗺️ Commute not filled'],
+                      ['push_on', '🔔 Notifications on'],
+                      ['push_off', '🔕 Notifications off'],
+                      ['work_verified', '🏢 Work verified'],
                       ['low_balance', '⚠️ Low balance'],
                       ['no_rides', '😴 No rides'],
                       ['referred', '🎁 Referred'],
@@ -1158,27 +818,6 @@ export default function AdminDashboard() {
                     {CITY_NAMES.map(c => <option key={c} value={c}>{c}</option>)}
                   </select>
                 </div>
-                {false && (
-                <div style={{ display: 'none' }}>
-                  {[
-                    ['low_balance', '⚠️ Low balance'],
-                    ['no_rides', '😴 No rides'],
-                    ['referred', '🎁 Referred'],
-                    ['ios', '🍎 iOS'],
-                    ['android', '🤖 Android'],
-                    ['desktop', '💻 Desktop'],
-                    ['installed', '📲 Installed app'],
-                    ['browser', '🌐 Browser only'],
-                    ['unknown_platform', '❓ Unknown device'],
-                  ].map(([f, label]) => (
-                    <button key={f} onClick={() => setUserFilter(f)} style={{
-                      padding: '6px 12px', borderRadius: 20, border: 'none', cursor: 'pointer', whiteSpace: 'nowrap', fontSize: 11, fontWeight: 700,
-                      background: userFilter === f ? '#facc15' : '#1a1a1a', color: userFilter === f ? '#111' : '#666',
-                    }}>{label}</button>
-                  ))}
-                </div>
-                )}
-
                 {/* Sort */}
                 <div style={{ display: 'flex', gap: 8, marginBottom: 12, alignItems: 'center' }}>
                   <span style={{ fontSize: 11, color: '#555', flexShrink: 0 }}>Sort by:</span>
@@ -1272,7 +911,8 @@ export default function AdminDashboard() {
                       <div style={{ color: '#555', fontSize: 11, marginTop: 2 }}>{u.phone} · 🏙️ {u.city || 'Hyderabad'}</div>
                       <div style={{ display: 'flex', gap: 8, marginTop: 4, alignItems: 'center' }}>
                         <span style={{ color: '#16a34a', fontSize: 12, fontWeight: 700 }}>₹{Math.round((wallets[u.id] || 0) / 100)}</span>
-                        <span style={{ color: '#555', fontSize: 11 }}>🚗 {u.total_rides_given || 0} · 🙋 {u.total_rides_taken || 0}</span>
+                        <span style={{ color: '#555', fontSize: 11 }}>🚗 {givenOf(u)} · 🙋 {takenOf(u)}</span>
+                        {extras && <span style={{ fontSize: 11, fontWeight: 700, color: { both: '#4ade80', one: '#fbbf24', no: '#f87171', none: '#777' }[pinsOf(u)] }}>{{ both: '📍 Pinned', one: '📍 1 of 2', no: '📍 No pins', none: 'No commute' }[pinsOf(u)]}</span>}
                         <span style={{ color: '#555', fontSize: 11, marginLeft: 'auto' }}>
                           {u.last_seen_at
                             ? `👁 ${new Date(u.last_seen_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}`
@@ -1711,17 +1351,17 @@ export default function AdminDashboard() {
 
             {/* ── CITY ANALYTICS ── */}
             {tab === 'cities' && (
-              <CityAnalyticsTab supabase={supabase} />
+              <CityAnalyticsTab supabase={supabase} onOpenCity={c => { setUserCity(c); setUserFilter('all'); switchTab('users') }} />
             )}
 
             {/* ── RATINGS MONITOR ── */}
             {tab === 'ratings' && (
-              <RatingsTab supabase={supabase} />
+              <RatingsTab supabase={supabase} onOpenUser={id => { const u = users.find(x => x.id === id); if (u) setSelectedUser(u) }} />
             )}
 
             {/* ── HEALTH: data checks + errors from users' phones ── */}
             {tab === 'health' && (
-              <HealthTab supabase={supabase} />
+              <HealthTab supabase={supabase} onOpen={switchTab} />
             )}
 
             {/* ── REFERRAL TRACKER ── */}
@@ -1736,7 +1376,7 @@ export default function AdminDashboard() {
 
             {/* ── SUBSCRIPTIONS ── */}
             {tab === 'subs' && (
-              <SubscriptionsTab supabase={supabase} />
+              <SubscriptionsTab supabase={supabase} users={users} />
             )}
 
             {/* ── LIVE RIDES ── */}
@@ -1754,14 +1394,19 @@ export default function AdminDashboard() {
               <PendingBookingsTab supabase={supabase} />
             )}
 
+            {/* ── DAILY RIDE MESSAGE ── */}
+            {tab === 'digest' && (
+              <AdminDailyMessage onOpenUser={id => { const u = users.find(x => x.id === id); if (u) setSelectedUser(u) }} />
+            )}
+
             {/* ── HOME POPUP ── */}
             {tab === 'popup' && (
-              <HomePopupTab supabase={supabase} />
+              <HomePopupTab supabase={supabase} onOpenUser={id => { const u = users.find(x => x.id === id); if (u) setSelectedUser(u) }} />
             )}
 
             {/* ── COMMUTES ── */}
             {tab === 'commutes' && (
-              <CommutesTab supabase={supabase} users={users} />
+              <CommutesTab supabase={supabase} users={users} onOpenUser={setSelectedUser} />
             )}
 
             {/* ── UNPAID FARES ── */}
@@ -1784,7 +1429,12 @@ export default function AdminDashboard() {
     </div>
 
     {/* User detail panel */}
-    {selectedUser && <UserDetailPanel u={selectedUser} />}
+    {selectedUser && (
+      <AdminUserPanel u={selectedUser} users={users} extra={extras?.[selectedUser.id]} balance={wallets[selectedUser.id]}
+        flags={suspiciousUsers.find(x => x.id === selectedUser.id)?.flags} logAdmin={logAdmin}
+        onClose={() => setSelectedUser(null)} onPhoto={setViewAdminPhoto} onVerify={toggleVerified} onBan={banUser} onDelete={deleteUser}
+        onCredited={(id, paise) => setWallets(prev => ({ ...prev, [id]: (prev[id] || 0) + paise }))} />
+    )}
     {selectedRide && <RideDetailPanel ride={selectedRide} supabase={supabase} onClose={() => setSelectedRide(null)} />}
 
     {/* Photo viewer */}
@@ -1828,6 +1478,7 @@ function RideDetailPanel({ ride, supabase, onClose }) {
         <div style={{ fontSize: 12, color: '#888', marginBottom: 14 }}>
           Seats: {ride.seats_available}/{ride.seats_total} available · <span style={{ color: statusColor[ride.status] || '#888' }}>● {ride.status}</span>
         </div>
+        <PickupPoints ride={ride} dark />
         {ride.route_description && <div style={{ fontSize: 11, color: '#666', background: '#1a1a1a', borderRadius: 8, padding: '8px 10px', marginBottom: 14 }}>🛣️ {ride.route_description}</div>}
 
         {/* Bookings */}
@@ -2079,74 +1730,85 @@ function RechargesTab({ supabase }) {
 }
 
 // ── CITY ANALYTICS ──
-function CityAnalyticsTab({ supabase }) {
+function CityAnalyticsTab({ supabase, onOpenCity }) {
   const [data, setData] = useState(null)
-  useEffect(()=>{load()},[])
+  const [error, setError] = useState('')
+  useEffect(() => { load() }, [])
+  // Counted in the database: this screen used to download rides and bookings, which stop at 1,000 rows, so its numbers were too low.
   async function load() {
-    const [ridesRes, usersRes, bookRes] = await Promise.all([
-      supabase.from('rides').select('city,from_location,to_location,ride_time'),
-      supabase.from('profiles').select('city'),
-      supabase.from('bookings').select('status,rides(city)'),
-    ])
-    const cities = CITY_NAMES
-    const cs = {}
-    cities.forEach(c=>{cs[c]={rides:0,users:0,bookings:0,corridors:{},hours:{}}})
-    ;(ridesRes.data||[]).forEach(r=>{
-      const c=r.city||'Hyderabad'
-      if(!cs[c])return
-      cs[c].rides++
-      const corr=`${r.from_location?.split(' ').slice(0,2).join(' ')} → ${r.to_location?.split(' ').slice(0,2).join(' ')}`
-      cs[c].corridors[corr]=(cs[c].corridors[corr]||0)+1
-      const hr=parseInt(r.ride_time?.split(':')[0]||0)
-      cs[c].hours[hr]=(cs[c].hours[hr]||0)+1
-    })
-    ;(usersRes.data||[]).forEach(u=>{const c=u.city||'Hyderabad';if(cs[c])cs[c].users++})
-    ;(bookRes.data||[]).forEach(b=>{const c=b.rides?.city||'Hyderabad';if(cs[c])cs[c].bookings++})
-    setData(cs)
+    const { data: d, error: e } = await supabase.rpc('admin_city_stats')
+    setError(e?.message || ''); setData(d || null)
   }
-  if(!data)return <div style={{color:'#888',padding:40,textAlign:'center'}}>Loading...</div>
+  if (error) return <div style={{ background: '#2a1a05', border: '1px solid #92400e', borderRadius: 12, padding: 14, fontSize: 13, color: '#fbbf24' }}>Run 28_city_ratings_health.sql once, then reopen this screen.<div style={{ fontSize: 11, color: '#a16207', marginTop: 6 }}>{error}</div></div>
+  if (!data) return <div style={{ color: '#888', padding: 40, textAlign: 'center' }}>Loading…</div>
+  // One plain sentence per city: what is missing there.
+  const verdict = (c) => {
+    const pct = c.riders ? Math.round((c.riders_with_ride / c.riders) * 100) : 0
+    if (!c.owners_posting) return ['🔴', '#f87171', c.riders ? `No car owner is posting. ${c.riders} riders have nothing to book.` : 'No car owner is posting.']
+    if (c.riders === 0) return ['🟡', '#fbbf24', 'Owners are posting but no rider has filled a commute.']
+    if (pct < 50) return ['🟡', '#fbbf24', `Only ${pct}% of riders have a matching ride. Find owners on the routes below.`]
+    if (c.requests_30d < 5) return ['🟡', '#fbbf24', `${pct}% of riders have a matching ride, but hardly anyone requests. Bring riders back.`]
+    return ['🟢', '#4ade80', `${pct}% of riders have a matching ride.`]
+  }
+  const cities = [...(data.cities || [])].sort((a, b) => b.users - a.users)
+  const Num = ({ n, label, sub }) => (
+    <div style={{ background: '#111', borderRadius: 10, padding: '9px 4px', textAlign: 'center' }}>
+      <div style={{ fontSize: 18, fontWeight: 900, color: n ? '#fff' : '#666' }}>{n}</div>
+      <div style={{ fontSize: 10, color: '#888', marginTop: 1 }}>{label}</div>
+      {sub ? <div style={{ fontSize: 10, color: '#4ade80', marginTop: 1 }}>{sub}</div> : null}
+    </div>
+  )
   return (
     <div>
-      <div style={{display:'grid',gridTemplateColumns:'1fr',gap:12,marginBottom:16}}>
-        {Object.entries(data).map(([city,stats])=>{
-          const topC=Object.entries(stats.corridors).sort(([,a],[,b])=>b-a).slice(0,3)
-          const peak=Object.entries(stats.hours).sort(([,a],[,b])=>b-a)[0]
-          const warn=stats.rides===0||(stats.users>3&&stats.rides<2)
-          return (
-            <div key={city} style={{background:'#111',borderRadius:14,padding:14,border:warn?'1px solid #ef4444':'1px solid #222'}}>
-              <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:10}}>
-                <div style={{fontWeight:800,fontSize:14,color:'#fff'}}>{city}</div>
-                {warn&&<span style={{background:'#7f1d1d',color:'#fca5a5',fontSize:9,padding:'2px 8px',borderRadius:10,fontWeight:700}}>⚠️ Low Rides</span>}
-              </div>
-              <div style={{display:'flex',gap:6,marginBottom:10}}>
-                {[['🚗',stats.rides,'Rides'],['👥',stats.users,'Users'],['🎫',stats.bookings,'Bookings']].map(([icon,val,label])=>(
-                  <div key={label} style={{flex:1,background:'#1a1a1a',borderRadius:8,padding:'8px 4px',textAlign:'center'}}>
-                    <div style={{fontSize:14,fontWeight:800,color:'#facc15'}}>{val}</div>
-                    <div style={{fontSize:9,color:'#555',marginTop:2}}>{label}</div>
-                  </div>
-                ))}
-              </div>
-              {topC.length>0&&<div style={{marginBottom:8}}>{topC.map(([c,n])=>(
-                <div key={c} style={{fontSize:10,color:'#666',marginBottom:2,display:'flex',justifyContent:'space-between'}}>
-                  <span style={{overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap',flex:1}}>{c}</span>
-                  <span style={{color:'#facc15',flexShrink:0,marginLeft:6}}>{n}x</span>
-                </div>
-              ))}</div>}
-              {peak&&<div style={{fontSize:10,color:'#555'}}>⏰ Peak: {peak[0]}:00–{parseInt(peak[0])+1}:00</div>}
+      {cities.map(c => {
+        const [dot, color, text] = verdict(c), pct = c.riders ? (c.riders_with_ride / c.riders) * 100 : 0
+        return (
+          <div key={c.city} style={{ background: '#1a1a1a', borderRadius: 14, padding: 14, marginBottom: 12, border: '1px solid #222' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ fontWeight: 800, fontSize: 16 }}>{dot} {c.city}</div>
+              <button onClick={() => onOpenCity(c.city)} style={{ background: '#222', border: 'none', color: '#facc15', borderRadius: 8, padding: '7px 11px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>Users ›</button>
             </div>
-          )
-        })}
-      </div>
-      <div style={{background:'#111',borderRadius:12,padding:12,fontSize:12,color:'#555'}}>
-        💡 Cities marked ⚠️ have users but low ride supply. Consider targeting drivers there.
-      </div>
+            <div style={{ fontSize: 13, color, margin: '6px 0 10px', lineHeight: 1.45 }}>{text}</div>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 6 }}>
+              <Num n={c.users} label="users" sub={c.new_30d ? `+${c.new_30d} in 30 days` : ''} />
+              <Num n={c.active_7d} label="opened in 7 days" />
+              <Num n={c.owners_posting} label="owners posting" />
+              <Num n={c.rides_7d} label="rides, next 7 days" sub={c.seats_7d ? `${c.seats_7d} seats free` : ''} />
+              <Num n={c.requests_30d} label="requests, 30 days" />
+              <Num n={c.confirmed_30d} label="approved, 30 days" />
+            </div>
+            {c.riders > 0 && (<>
+              <div style={{ fontSize: 12, color: '#aaa', margin: '12px 0 5px' }}>Riders with a matching ride on {dayLabel(data.day)}: <b style={{ color: '#fff' }}>{c.riders_with_ride} of {c.riders}</b></div>
+              <div style={{ height: 8, background: '#2a2a2a', borderRadius: 4, overflow: 'hidden' }}><div style={{ width: `${pct}%`, height: '100%', background: color }} /></div>
+            </>)}
+            {c.no_ride_routes.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <div style={{ fontSize: 12, color: '#fbbf24', fontWeight: 700, marginBottom: 4 }}>Riders waiting, no ride on their route</div>
+                {c.no_ride_routes.map((x, i) => <div key={i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12, color: '#ccc', padding: '3px 0' }}><span>{x.home} → {x.office}</span><b>{x.n}</b></div>)}
+              </div>
+            )}
+            {c.top_routes.length > 0 && (
+              <div style={{ marginTop: 12 }}>
+                <div style={{ fontSize: 12, color: '#888', fontWeight: 700, marginBottom: 4 }}>Most rides, next 7 days</div>
+                {c.top_routes.map((x, i) => <div key={i} style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 12, color: '#ccc', padding: '3px 0' }}><span>{x.from} → {x.to}</span><b>{x.n}</b></div>)}
+              </div>
+            )}
+          </div>
+        )
+      })}
     </div>
   )
 }
 
 // ── RATINGS MONITOR ──
 // ── Health: is the data consistent, and what is going wrong on users' phones? ──
-function HealthTab({ supabase }) {
+// Where to go to fix a problem the health check found.
+const HEALTH_GO = {
+  commute_city: ['commutes', 'Fix in Commutes'], evening_am: ['commutes', 'Fix in Commutes'], request_waiting: ['pending', 'Open Pending Requests'], pending_stuck: ['pending', 'Open Pending Requests'],
+  digest_email: ['digest', 'Open Daily Ride Message'], digest_job: ['digest', 'Open Daily Ride Message'], paid_not_credited: ['recharges', 'Open Recharges'], pro_paid_not_active: ['subs', 'Open Subscriptions'], rating_wrong: ['ratings', 'Open Ratings'],
+}
+function HealthTab({ supabase, onOpen }) {
+  const [copied, setCopied] = useState(false)
   const [health, setHealth] = useState(null)
   const [errors, setErrors] = useState(null)
   const [days, setDays] = useState(7)
@@ -2155,8 +1817,8 @@ function HealthTab({ supabase }) {
 
   async function load(d = days) {
     setBusy(true)
-    const [h, e] = await Promise.all([supabase.rpc('admin_health_check'), supabase.rpc('admin_client_errors', { p_days: d })])
-    setHealth(h.error || !h.data ? { error: h.error?.message || 'No data returned' } : h.data)
+    const [h, e] = await Promise.all([loadHealth(), supabase.rpc('admin_client_errors', { p_days: d })])
+    setHealth(h)
     setErrors(e.error ? { error: e.error.message } : (e.data || []))
     setBusy(false)
   }
@@ -2186,8 +1848,20 @@ function HealthTab({ supabase }) {
   const ago = (ts) => { const m = Math.max(0, Math.round((Date.now() - new Date(ts).getTime()) / 60000)); return m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago` }
   const errList = Array.isArray(errors) ? errors : []
 
+  // Everything a developer needs, as text: problems with examples, and the errors from phones.
+  async function copyReport() {
+    const lines = [`CarpoolKaro health report, ${fmtIST(health.checked_at)}, build ${APP_BUILD_ID}`, '']
+    problems.forEach(c => { lines.push(`[${c.level}] ${c.title}: ${c.level === 'unknown' ? c.error : c.count}`); (c.sample || []).forEach(x => lines.push('  ' + JSON.stringify(x))) })
+    if (!problems.length) lines.push(`All ${checks.length} checks passed`)
+    lines.push('', `Errors on phones, last ${days} days: ${errList.length}`)
+    errList.slice(0, 20).forEach(e => { lines.push(`- ${e.message} | ${e.times}x, ${e.users} users | ${(e.paths || []).join(', ')} | ${(e.platforms || []).join(', ')} | last ${fmtIST(e.last_seen)}`); if (e.extra) lines.push('  ' + String(e.extra).slice(0, 300)); if (e.stack) lines.push('  ' + String(e.stack).split('\n').slice(0, 4).join(' | ')) })
+    try { await navigator.clipboard.writeText(lines.join('\n')); setCopied(true); setTimeout(() => setCopied(false), 2000) } catch (_) { alert(lines.join('\n')) }
+  }
+
   return (
     <div>
+      <button onClick={copyReport} style={{ width: '100%', padding: 12, marginBottom: 12, background: '#1a1a1a', color: copied ? '#4ade80' : '#facc15', border: '1px solid #333', borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: 'pointer' }}>{copied ? '✓ Copied. Paste it to your developer' : '📋 Copy full report'}</button>
+      {health.extraMissing && <div style={{ background: '#2a1a05', border: '1px solid #92400e', borderRadius: 10, padding: 12, fontSize: 12, color: '#fbbf24', marginBottom: 12 }}>10 newer checks are not installed. Run 28_city_ratings_health.sql once.</div>}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12 }}>
         <div style={{ fontSize: 11, color: '#666' }}>Checked {fmtIST(health.checked_at)}</div>
         <button onClick={() => load()} disabled={busy} style={{ padding: '8px 14px', background: '#222', color: '#fff', border: '1px solid #333', borderRadius: 10, fontSize: 12, fontWeight: 700, cursor: 'pointer', opacity: busy ? 0.5 : 1 }}>{busy ? 'Checking…' : '🔄 Check again'}</button>
@@ -2211,6 +1885,7 @@ function HealthTab({ supabase }) {
                 {Object.entries(row).map(([k, v]) => <span key={k} style={{ wordBreak: 'break-word' }}><span style={{ color: '#666' }}>{k}:</span> {cell(v)}</span>)}
               </div>
             ))}
+            {HEALTH_GO[c.key] && <button onClick={() => onOpen(HEALTH_GO[c.key][0])} style={{ marginTop: 10, padding: '8px 12px', background: '#facc15', color: '#111', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 800, cursor: 'pointer' }}>{HEALTH_GO[c.key][1]} ›</button>}
             {c.count > (c.sample || []).length && c.level !== 'unknown' && c.key !== 'client_errors_24h' &&
               <div style={{ fontSize: 11, color: '#888', marginTop: 6 }}>Showing {(c.sample || []).length} of {c.count}.</div>}
           </div>
@@ -2272,70 +1947,67 @@ function HealthTab({ supabase }) {
   )
 }
 
-function RatingsTab({ supabase }) {
-  const [ratings, setRatings] = useState([])
-  const [lowUsers, setLowUsers] = useState([])
-  useEffect(()=>{load()},[])
-  async function load() {
-    const [r1, r2, r3] = await Promise.all([
-      supabase.from('ratings').select('*').order('created_at',{ascending:false}).limit(40),
-      supabase.from('profiles').select('id,full_name,avg_rating,email').lt('avg_rating',3.5).gt('avg_rating',0).order('avg_rating'),
-      supabase.from('profiles').select('id,full_name'),
-    ])
-    // Build name lookup
-    const nameMap = {}
-    ;(r3.data||[]).forEach(p => { nameMap[p.id] = p.full_name })
-    // Attach names to ratings
-    const ratedWithNames = (r1.data||[]).map(r => ({
-      ...r,
-      raterName: nameMap[r.rated_by] || r.rated_by?.slice(0,8) || '?',
-      rateeName: nameMap[r.rated_user] || r.rated_user?.slice(0,8) || '?',
-    }))
-    setRatings(ratedWithNames)
-    setLowUsers(r2.data||[])
+function RatingsTab({ supabase, onOpenUser }) {
+  const [d, setD] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => { supabase.rpc('admin_ratings_overview').then(({ data, error: e }) => { setD(data || null); setError(e?.message || '') }) }, [])
+  if (error) return <div style={{ background: '#2a1a05', border: '1px solid #92400e', borderRadius: 12, padding: 14, fontSize: 13, color: '#fbbf24' }}>Run 28_city_ratings_health.sql once, then reopen this screen.<div style={{ fontSize: 11, color: '#a16207', marginTop: 6 }}>{error}</div></div>
+  if (!d) return <div style={{ color: '#888', padding: 40, textAlign: 'center' }}>Loading…</div>
+  const pct = (n) => (d.completed_30d ? Math.round((n / d.completed_30d) * 100) : 0)
+  async function warn(u) {
+    if (!confirm(`Send a rating notice to ${u.full_name}?`)) return
+    const { error: e } = await supabase.from('notifications').insert({ user_id: u.id, type: 'system', title: '⚠️ Rating Notice', message: 'Your rating has dropped. Please maintain good conduct to continue using CarpoolKaro.', is_read: false })
+    if (e) { alert('Not sent: ' + e.message); return }
+    supabase.rpc('log_admin_action', { p_action: 'warn_rating', p_target: u.id, p_details: {} }).then(() => {}, () => {})
+    alert(`Notice sent to ${u.full_name}`)
   }
+  const box = { background: '#1a1a1a', borderRadius: 14, padding: 14, marginBottom: 12, border: '1px solid #222' }
   return (
     <div>
-      {lowUsers.length>0&&(
-        <div style={{marginBottom:20}}>
-          <div style={{fontSize:11,fontWeight:800,color:'#ef4444',marginBottom:10,letterSpacing:1}}>⚠️ LOW RATED USERS (below 3.5 ⭐)</div>
-          {lowUsers.map(u=>(
-            <div key={u.id} style={{background:'#1a0a0a',border:'1px solid #7f1d1d',borderRadius:12,padding:14,marginBottom:8,display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-              <div>
-                <div style={{fontWeight:700,fontSize:13,color:'#fff'}}>{u.full_name}</div>
-                <div style={{fontSize:10,color:'#555',marginTop:2}}>{u.email}</div>
-              </div>
-              <div style={{textAlign:'right'}}>
-                <div style={{fontSize:20,fontWeight:900,color:'#ef4444'}}>⭐ {Number(u.avg_rating).toFixed(1)}</div>
-                <button onClick={async()=>{
-                  await supabase.from('notifications').insert({user_id:u.id,type:'system',title:'⚠️ Rating Notice',message:'Your rating has dropped. Please maintain good conduct to continue using CarpoolKaro.',is_read:false})
-                  supabase.rpc('log_admin_action',{p_action:'warn_rating',p_target:u.id,p_details:{}}).then(()=>{},()=>{})
-                  alert(`Warning sent to ${u.full_name}`)
-                }} style={{marginTop:6,background:'#7f1d1d',color:'#fca5a5',border:'none',borderRadius:8,padding:'4px 10px',fontSize:11,fontWeight:700,cursor:'pointer'}}>⚠️ Warn</button>
-              </div>
+      <div style={box}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+          <span style={{ fontSize: 30, fontWeight: 900, color: '#facc15' }}>{d.total ? Number(d.average).toFixed(1) : '—'}</span>
+          <span style={{ fontSize: 13, color: '#aaa' }}>average of {d.total} rating{d.total === 1 ? '' : 's'}</span>
+        </div>
+        {[5, 4, 3, 2, 1].map(n => (
+          <div key={n} style={{ display: 'grid', gridTemplateColumns: '28px 1fr 28px', gap: 8, alignItems: 'center', marginTop: 6, fontSize: 12, color: '#aaa' }}>
+            <span>{n} ★</span>
+            <div style={{ height: 7, background: '#2a2a2a', borderRadius: 4, overflow: 'hidden' }}><div style={{ width: `${d.total ? ((d.stars[n] || 0) / d.total) * 100 : 0}%`, height: '100%', background: n >= 4 ? '#facc15' : n === 3 ? '#f97316' : '#ef4444' }} /></div>
+            <span style={{ textAlign: 'right' }}>{d.stars[n] || 0}</span>
+          </div>
+        ))}
+      </div>
+      <div style={box}>
+        <div style={{ fontSize: 13, fontWeight: 800, color: '#facc15', marginBottom: 6 }}>Do people rate? Last 30 days</div>
+        <div style={{ fontSize: 13, color: '#ddd', lineHeight: 1.7 }}>
+          {d.completed_30d} completed booking{d.completed_30d === 1 ? '' : 's'}<br />
+          🙋 Riders rated {d.by_rider_30d} ({pct(d.by_rider_30d)}%)<br />
+          🚗 Owners rated {d.by_owner_30d} ({pct(d.by_owner_30d)}%)
+        </div>
+      </div>
+      {d.low.length > 0 ? (
+        <div style={{ ...box, border: '1px solid #7f1d1d' }}>
+          <div style={{ fontSize: 13, fontWeight: 800, color: '#f87171', marginBottom: 6 }}>Below 3.5 stars</div>
+          {d.low.map(u => (
+            <div key={u.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '8px 0', borderTop: '1px solid #2a2a2a' }}>
+              <div onClick={() => onOpenUser(u.id)} style={{ flex: 1, cursor: 'pointer', fontSize: 13, fontWeight: 700 }}>{u.full_name}<div style={{ fontSize: 12, color: '#888', fontWeight: 400 }}>★ {Number(u.avg_rating).toFixed(1)} from {u.total_ratings} rating{u.total_ratings === 1 ? '' : 's'}</div></div>
+              <button onClick={() => warn(u)} style={{ background: '#7f1d1d', color: '#fca5a5', border: 'none', borderRadius: 8, padding: '7px 11px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>Send notice</button>
             </div>
           ))}
         </div>
-      )}
-      {lowUsers.length===0&&<div style={{background:'#0d1f0d',border:'1px solid #166534',borderRadius:12,padding:16,marginBottom:16,textAlign:'center',color:'#4ade80',fontWeight:700}}>✅ All users have good ratings!</div>}
-      <div style={{fontSize:11,fontWeight:800,color:'#888',marginBottom:10,letterSpacing:1}}>RECENT RATINGS</div>
-      {ratings.length===0
-        ? <div style={{color:'#555',textAlign:'center',padding:30}}>No ratings yet</div>
-        : ratings.map(r=>(
-          <div key={r.id} style={{background:'#111',borderRadius:12,padding:12,marginBottom:8,display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-            <div style={{flex:1}}>
-              <div style={{fontSize:12,color:'#fff',fontWeight:600}}>
-                <span style={{color:'#94a3b8'}}>{r.raterName}</span>
-                <span style={{color:'#555',margin:'0 6px'}}>→</span>
-                <span>{r.rateeName}</span>
-              </div>
-              {r.comment&&<div style={{fontSize:11,color:'#666',marginTop:4,fontStyle:'italic'}}>"{r.comment}"</div>}
-              <div style={{fontSize:10,color:'#555',marginTop:3}}>{new Date(r.created_at).toLocaleDateString('en-IN')}</div>
-            </div>
-            <div style={{fontSize:18,fontWeight:900,color:r.stars>=4?'#facc15':r.stars>=3?'#f97316':'#ef4444',marginLeft:12,whiteSpace:'nowrap'}}>{'⭐'.repeat(Math.min(r.stars||0,5))}</div>
+      ) : d.total > 0 && <div style={{ ...box, border: '1px solid #166534', color: '#4ade80', fontSize: 13, fontWeight: 700 }}>✅ Nobody is below 3.5 stars</div>}
+      <div style={{ fontSize: 13, fontWeight: 800, color: '#facc15', margin: '18px 2px 8px' }}>Recent ratings</div>
+      {d.recent.length === 0 && <div style={{ color: '#888', textAlign: 'center', padding: 24, fontSize: 13 }}>No ratings yet</div>}
+      {d.recent.map(t => (
+        <div key={t.id} onClick={() => onOpenUser(t.rated_user)} style={{ ...box, padding: 12, marginBottom: 8, cursor: 'pointer' }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 10, fontSize: 13 }}>
+            <span><b>{t.by_name || 'Deleted user'}</b> <span style={{ color: '#888' }}>{t.by_owner ? '(owner)' : '(rider)'} rated</span> <b>{t.user_name || 'Deleted user'}</b></span>
+            <span style={{ color: t.stars >= 4 ? '#facc15' : t.stars === 3 ? '#f97316' : '#ef4444', fontWeight: 900, whiteSpace: 'nowrap' }}>{t.stars} ★</span>
           </div>
-        ))
-      }
+          {t.comment && <div style={{ fontSize: 13, color: '#ccc', marginTop: 5 }}>"{t.comment}"</div>}
+          <div style={{ fontSize: 11, color: '#777', marginTop: 5 }}>{fmtIST(t.created_at)}{t.ride_from ? ` · ${t.ride_from} → ${t.ride_to}` : ''}</div>
+        </div>
+      ))}
     </div>
   )
 }
@@ -2415,8 +2087,10 @@ function NotifyTab({ supabase, users }) {
   const [history, setHistory] = useState([])
   useEffect(()=>{loadHistory()},[])
   async function loadHistory() {
-    const {data} = await supabase.from('notifications').select('title,message,created_at').eq('type','admin_broadcast').order('created_at',{ascending:false}).limit(15)
-    setHistory(data||[])
+    const {data} = await supabase.from('notifications').select('title,message,created_at').eq('type','admin_broadcast').order('created_at',{ascending:false}).limit(1000)
+    // One line per message, not one per person who got it.
+    const seen = new Set()
+    setHistory((data||[]).filter(n => { const k = `${n.title}|${n.message}|${n.created_at?.slice(0,13)}`; if (seen.has(k)) return false; seen.add(k); return true }).slice(0,15))
   }
   const getTargets = () => {
     if(targetType==='city') return users.filter(u=>u.city===targetCity)
@@ -2435,7 +2109,8 @@ function NotifyTab({ supabase, users }) {
     if(targets.length===0){alert('No users match this target.');return}
     if(!confirm(`Send this notification to ${targets.length} user${targets.length!==1?'s':''}?\n\n${title}\n${message}`))return
     setSending(true)
-    await supabase.from('notifications').insert(targets.map(u=>({user_id:u.id,title,message,type:'admin_broadcast',is_read:false})))
+    const { error } = await supabase.from('notifications').insert(targets.map(u=>({user_id:u.id,title,message,type:'admin_broadcast',is_read:false})))
+    if (error) { setSending(false); alert('Not sent: ' + error.message); return }   // it used to say "Sent" even when this failed
     supabase.rpc('log_admin_action',{p_action:'broadcast',p_target:null,p_details:{title,count:targets.length,target:targetType}}).then(()=>{},()=>{})
     setSending(false)
     setSent(targets.length)
@@ -2524,11 +2199,12 @@ function NotifyTab({ supabase, users }) {
 }
 
 // ── SUBSCRIPTIONS MANAGEMENT ──
-function SubscriptionsTab({ supabase }) {
+function SubscriptionsTab({ supabase, users }) {
+  const [who, setWho] = useState('')
   const [subs, setSubs] = useState([])
   const [loading, setLoading] = useState(true)
   const [subRevenue, setSubRevenue] = useState(0)
-  const [promoDate, setPromoDate] = useState('2026-12-31')
+  const [promoDate, setPromoDate] = useState(in30Days)
   useEffect(() => { load() }, [])
   async function load() {
     setLoading(true)
@@ -2564,6 +2240,9 @@ function SubscriptionsTab({ supabase }) {
     const { error } = await supabase.rpc('admin_set_subscription', { p_user_id: userId, p_expires_at: expires })
     const data = error ? null : [{ id: userId }]
     if (error || !data?.length) { alert('Could not grant. Check the admin profile-update policy.'); return }
+    const until = new Date(dateStr).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+    await supabase.from('notifications').insert({ user_id: userId, title: '⭐ You got Pro!', message: `You've been given free CarpoolKaro Pro until ${until}. Enjoy zero platform fees!`, type: 'booking', is_read: false })
+    supabase.rpc('log_admin_action', { p_action: 'grant_pro', p_target: userId, p_details: { until: expires } }).then(() => {}, () => {})
     alert(`✅ Pro granted until ${new Date(dateStr).toLocaleDateString('en-IN', { day:'numeric', month:'short', year:'numeric' })}`)
     load()
   }
@@ -2619,6 +2298,25 @@ function SubscriptionsTab({ supabase }) {
             Grant to ALL
           </button>
         </div>
+      </div>
+
+      {/* One user (this used to be the Pro box on each user's page) */}
+      <div style={{ background: '#111', borderRadius: 12, padding: 14, marginBottom: 20, border: '1px solid #333' }}>
+        <div style={{ fontSize: 13, fontWeight: 800, color: '#fff', marginBottom: 8 }}>Give Pro to one user</div>
+        <input value={who} onChange={e => setWho(e.target.value)} placeholder="🔍 Name, email or phone" style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: '1px solid #333', background: '#1a1a1a', color: '#fff', fontSize: 13, boxSizing: 'border-box' }} />
+        {who.trim().length >= 2 && (() => {
+          const q = who.trim().toLowerCase()
+          const hits = users.filter(u => u.full_name?.toLowerCase().includes(q) || u.email?.toLowerCase().includes(q) || u.phone?.includes(q)).slice(0, 6)
+          if (!hits.length) return <div style={{ fontSize: 12, color: '#888', marginTop: 8 }}>No user found</div>
+          return hits.map(u => (
+            <div key={u.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, padding: '9px 0', borderBottom: '1px solid #222' }}>
+              <span style={{ fontSize: 13, color: '#ddd', minWidth: 0 }}>{u.full_name || u.email} <span style={{ color: '#777', fontSize: 11 }}>{u.phone}</span></span>
+              <button onClick={() => { if (confirm(`Give Pro to ${u.full_name || u.email} until ${new Date(promoDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })}?`)) grantProUntil(u.id, promoDate) }}
+                style={{ background: '#facc15', color: '#111', border: 'none', borderRadius: 8, padding: '7px 10px', fontSize: 11, fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap' }}>Until {new Date(promoDate).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}</button>
+            </div>
+          ))
+        })()}
+        <div style={{ fontSize: 11, color: '#777', marginTop: 8 }}>Uses the date in Launch Promo above.</div>
       </div>
 
       <div style={{fontSize:11,fontWeight:800,color:'#facc15',marginBottom:10,letterSpacing:1}}>⭐ ACTIVE PRO MEMBERS</div>
@@ -2685,7 +2383,7 @@ function LiveRidesTab({ supabase }) {
 
 📍 From: ${r.from_location}
 📍 To: ${r.to_location}
-${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}💰 Fare: ₹${r.fare} per seat
+${r.route_description ? `🛣️ Route: ${r.route_description}\n` : ''}${pointsText(r)}💰 Fare: ₹${r.fare} per seat
 💺 Seats Available: ${r.seats_available}
 
 🔗 Book on CarpoolKaro: https://app.carpoolkaro.com`
@@ -2759,7 +2457,7 @@ function PayoutsTab({ supabase }) {
   useEffect(() => { load() }, [])
   async function load() {
     const [completedRides, profiles] = await Promise.all([
-      supabase.from('bookings').select('rider_id,seats_booked,ride_fare,rides(driver_id,fare,from_location,to_location,ride_date)').eq('status','completed'),
+      supabase.from('bookings').select('rider_id,seats_booked,ride_fare,driver_confirmed,rides(driver_id,fare,from_location,to_location,ride_date)').eq('status','completed').limit(1000),
       supabase.from('profiles').select('id,full_name,phone,upi_id,total_rides_given,avg_rating'),
     ])
     const profileMap = {}
@@ -2768,9 +2466,11 @@ function PayoutsTab({ supabase }) {
     ;(completedRides.data||[]).forEach(b => {
       const dId = b.rides?.driver_id
       if (!dId) return
-      if (!driverMap[dId]) driverMap[dId] = { rides: 0, earned: 0, profile: profileMap[dId] }
+      if (!driverMap[dId]) driverMap[dId] = { rides: 0, earned: 0, received: 0, profile: profileMap[dId] }
       driverMap[dId].rides++
-      driverMap[dId].earned += Number(b.ride_fare || b.rides?.fare || 0) - 2
+      // The whole fare is the owner's; the ₹2 fee is taken from the wallet, so it must not be subtracted here.
+      driverMap[dId].earned += Number(b.ride_fare || b.rides?.fare || 0)
+      if (b.driver_confirmed) driverMap[dId].received += Number(b.ride_fare || b.rides?.fare || 0)
     })
     const sorted = Object.values(driverMap).sort((a,b) => b.earned - a.earned)
     setData({ drivers: sorted, totalPaid: sorted.reduce((s,d)=>s+d.earned,0) })
@@ -2787,7 +2487,7 @@ function PayoutsTab({ supabase }) {
         ))}
       </div>
       <div style={{fontSize:11,color:'#555',background:'#111',borderRadius:10,padding:'10px 14px',marginBottom:16}}>
-        💡 Earnings = fare collected via UPI directly from riders. CarpoolKaro only takes ₹2 platform fee per booking.
+        Fares of completed bookings. Riders pay owners directly. "Confirmed" is what the owner marked as received.
       </div>
       <div style={{fontSize:11,fontWeight:800,color:'#888',marginBottom:10,letterSpacing:1}}>🏆 TOP EARNERS</div>
       {data.drivers.length === 0 ? <div style={{color:'#555',textAlign:'center',padding:30}}>No completed rides yet</div> :
@@ -2802,7 +2502,7 @@ function PayoutsTab({ supabase }) {
             </div>
             <div style={{textAlign:'right'}}>
               <div style={{fontSize:18,fontWeight:900,color:'#22c55e'}}>₹{d.earned}</div>
-              <div style={{fontSize:9,color:'#555'}}>{d.rides} rides</div>
+              <div style={{fontSize:11,color:'#888'}}>{d.rides} booking{d.rides===1?'':'s'} · ₹{d.received} confirmed</div>
             </div>
           </div>
         ))
@@ -2813,113 +2513,66 @@ function PayoutsTab({ supabase }) {
 
 // ── APP VERSION CONTROL ──
 function AppVersionTab({ supabase }) {
-  const [settings, setSettings] = useState({})
-  const [loading, setLoading] = useState(true)
+  const [settings, setSettings] = useState(null)
   const [saving, setSaving] = useState(false)
-  const [announcement, setAnnouncement] = useState('')
-  const [version, setVersion] = useState('2.0.0')
+  const [text, setText] = useState('')
   useEffect(() => { load() }, [])
   async function load() {
-    setLoading(true)
     const { data } = await supabase.from('app_settings').select('key,value')
-    const map = {}
-    ;(data||[]).forEach(s => { map[s.key] = s.value })
-    setSettings(map)
-    setAnnouncement(map.announcement || '')
-    setVersion(map.min_version || '2.0.0')
-    setLoading(false)
+    const map = Object.fromEntries((data || []).map(s => [s.key, s.value]))
+    setSettings(map); setText(map.announcement || '')
   }
-  async function saveSetting(key, value) {
+  async function save(changes, done) {
     setSaving(true)
-    await supabase.from('app_settings').upsert({ key, value, updated_at: new Date().toISOString() })
-    await load()
-    setSaving(false)
+    let bad = null
+    for (const [key, value] of Object.entries(changes)) {
+      const { error } = await supabase.from('app_settings').upsert({ key, value, updated_at: new Date().toISOString() })
+      if (error) { bad = error; break }
+    }
+    if (!bad) supabase.rpc('log_admin_action', { p_action: 'app_setting', p_target: null, p_details: changes }).then(() => {}, () => {})
+    await load(); setSaving(false)
+    alert(bad ? 'Not saved: ' + bad.message : done)
   }
-  if (loading) return <div style={{color:'#888',padding:40,textAlign:'center'}}>Loading...</div>
-  const isMaintenance = settings.maintenance_mode === 'true'
-  const isForceUpdate = settings.force_update === 'true'
+  if (!settings) return <div style={{ color: '#888', padding: 40, textAlign: 'center' }}>Loading…</div>
+  const maintenance = settings.maintenance_mode === 'true', live = settings.announcement || ''
+  let popups = []
+  try { const v = JSON.parse(settings.home_popup || '[]'); popups = Array.isArray(v) ? v : [] } catch (_) {}
+  const box = { background: '#1a1a1a', borderRadius: 14, padding: 16, marginBottom: 12, border: '1px solid #222' }
+  const h = { fontWeight: 800, fontSize: 15, marginBottom: 4 }, p = { fontSize: 13, color: '#aaa', lineHeight: 1.5 }
+  const btn = (bg, color) => ({ width: '100%', padding: 12, borderRadius: 10, border: 'none', background: bg, color, fontSize: 13, fontWeight: 800, cursor: 'pointer', marginTop: 12 })
   return (
     <div>
-      {/* Maintenance Mode */}
-      <div style={{background:isMaintenance?'#1a0a0a':'#111',border:`1px solid ${isMaintenance?'#ef4444':'#222'}`,borderRadius:14,padding:16,marginBottom:12}}>
-        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center'}}>
-          <div>
-            <div style={{fontWeight:800,fontSize:14,color:isMaintenance?'#ef4444':'#fff'}}>
-              🔧 Maintenance Mode {isMaintenance?'(ON)':'(OFF)'}
-            </div>
-            <div style={{fontSize:11,color:'#555',marginTop:4}}>
-              When ON → users see maintenance screen, cannot use app
-            </div>
-          </div>
-          <button onClick={() => saveSetting('maintenance_mode', isMaintenance?'false':'true')} disabled={saving}
-            style={{background:isMaintenance?'#16a34a':'#dc2626',color:'#fff',border:'none',borderRadius:10,padding:'10px 16px',fontSize:12,fontWeight:800,cursor:'pointer',flexShrink:0,marginLeft:12}}>
-            {isMaintenance?'Turn OFF':'Turn ON'}
-          </button>
-        </div>
-      </div>
-
-      {/* Force Update */}
-      <div style={{background:'#111',borderRadius:14,padding:16,marginBottom:12}}>
-        <div style={{display:'flex',justifyContent:'space-between',alignItems:'center',marginBottom:12}}>
-          <div>
-            <div style={{fontWeight:800,fontSize:14,color:'#fff'}}>🔄 Force Update</div>
-            <div style={{fontSize:11,color:'#555',marginTop:4}}>Show update prompt to all users</div>
-          </div>
-          <button onClick={() => saveSetting('force_update', isForceUpdate?'false':'true')} disabled={saving}
-            style={{background:isForceUpdate?'#16a34a':'#f59e0b',color:isForceUpdate?'#fff':'#111',border:'none',borderRadius:10,padding:'10px 14px',fontSize:12,fontWeight:800,cursor:'pointer',flexShrink:0,marginLeft:12}}>
-            {isForceUpdate?'Disable':'Enable'}
-          </button>
-        </div>
-        <div style={{fontSize:11,color:'#888',marginBottom:6,fontWeight:700}}>MIN VERSION</div>
-        <div style={{display:'flex',gap:8}}>
-          <input value={version} onChange={e=>setVersion(e.target.value)} placeholder="e.g. 2.1.0"
-            style={{flex:1,padding:'8px 12px',background:'#1a1a1a',color:'#fff',border:'1px solid #333',borderRadius:8,fontSize:13}} />
-          <button onClick={() => saveSetting('min_version', version)} disabled={saving}
-            style={{background:'#facc15',color:'#111',border:'none',borderRadius:8,padding:'8px 14px',fontSize:12,fontWeight:800,cursor:'pointer'}}>Save</button>
-        </div>
-      </div>
-
-      {/* Announcement Banner */}
-      <div style={{background:'#111',borderRadius:14,padding:16,marginBottom:12}}>
-        <div style={{fontWeight:800,fontSize:14,color:'#fff',marginBottom:4}}>📢 Announcement Banner</div>
-        <div style={{fontSize:11,color:'#555',marginBottom:12}}>Shows at top of app for all users. Leave empty to hide.</div>
-        <div style={{display:'flex',gap:6,flexWrap:'wrap',marginBottom:10}}>
-          {[
-            '🔧 Scheduled maintenance tonight 11 PM – 1 AM IST. Please plan accordingly.',
-            '🎉 New feature launched! Try live location sharing in chat.',
-            '🚀 App updated! Restart the app for the latest version.',
-            '🏖️ Holiday schedule: Fewer rides on 15 Aug. Post early!',
-            '💰 Special offer: Refer a friend this week, earn ₹20 bonus!',
-            '⚠️ Server maintenance on Sunday 2 AM – 4 AM IST.',
-          ].map(t => (
-            <button key={t} onClick={() => setAnnouncement(t)}
-              style={{padding:'5px 10px',background:'#1a1a1a',border:'1px solid #333',borderRadius:8,color:'#888',fontSize:10,cursor:'pointer',textAlign:'left'}}>
-              {t.slice(0,40)}...
-            </button>
-          ))}
-        </div>
-        <textarea value={announcement} onChange={e=>setAnnouncement(e.target.value)} rows={3}
-          placeholder="e.g. 🎉 New feature: Live location sharing is now available!"
-          style={{width:'100%',padding:'10px 12px',background:'#1a1a1a',color:'#fff',border:'1px solid #333',borderRadius:8,fontSize:13,resize:'vertical',boxSizing:'border-box',marginBottom:10}} />
-        <div style={{display:'flex',gap:8}}>
-          <button onClick={() => saveSetting('announcement', announcement)} disabled={saving}
-            style={{flex:1,background:'#facc15',color:'#111',border:'none',borderRadius:10,padding:12,fontSize:13,fontWeight:800,cursor:'pointer'}}>
-            💾 Save Announcement
-          </button>
-          {announcement && <button onClick={() => { setAnnouncement(''); saveSetting('announcement', '') }}
-            style={{background:'#333',color:'#888',border:'none',borderRadius:10,padding:12,fontSize:12,cursor:'pointer'}}>Clear</button>}
-        </div>
-      </div>
-
-      {/* Current Status */}
-      <div style={{background:'#0a0a0a',borderRadius:12,padding:14,fontSize:11,color:'#555'}}>
-        <div style={{fontWeight:700,color:'#888',marginBottom:8}}>CURRENT STATUS</div>
-        {Object.entries(settings).map(([k,v]) => (
-          <div key={k} style={{display:'flex',justifyContent:'space-between',marginBottom:4}}>
-            <span style={{color:'#555'}}>{k}</span>
-            <span style={{color:'#facc15',fontFamily:'monospace'}}>{v||'(empty)'}</span>
-          </div>
+      <div style={box}>
+        <div style={h}>📌 Right now</div>
+        {[['App', maintenance ? ['Closed for maintenance', '#f87171'] : ['Open for everyone', '#4ade80']], ['Banner', live ? ['Showing', '#facc15'] : ['None', '#888']], ['Home popups', [`${popups.length} live`, popups.length ? '#facc15' : '#888']],
+          ['Daily message', settings.ride_digest_paused === 'true' ? ['Paused', '#fbbf24'] : ['On, 8 PM', '#4ade80']], ['This phone runs build', [APP_BUILD_ID, '#ddd']]].map(([k, [v, c]]) => (
+          <div key={k} style={{ display: 'flex', justifyContent: 'space-between', gap: 10, padding: '8px 0', borderTop: '1px solid #262626', fontSize: 13 }}><span style={{ color: '#888' }}>{k}</span><b style={{ color: c, textAlign: 'right', overflowWrap: 'anywhere' }}>{v}</b></div>
         ))}
+      </div>
+
+      <div style={box}>
+        <div style={h}>📢 Banner on Home</div>
+        <div style={p}>A yellow line at the top of Home, for everyone.</div>
+        <textarea value={text} onChange={e => setText(e.target.value)} rows={3} maxLength={160} placeholder="e.g. Fewer rides on 1 January. Book early." style={{ width: '100%', marginTop: 10, padding: 12, background: '#111', color: '#fff', border: '1px solid #333', borderRadius: 10, fontSize: 14, boxSizing: 'border-box', resize: 'vertical' }} />
+        {text.trim() && <div style={{ marginTop: 8, background: 'linear-gradient(135deg,#f59e0b,#facc15)', borderRadius: 8, padding: '10px 12px', fontSize: 13, fontWeight: 600, color: '#111' }}>📢 {text.trim()}</div>}
+        <button disabled={saving || text.trim() === live} onClick={() => save({ announcement: text.trim() }, text.trim() ? 'Banner is live.' : 'Banner removed.')} style={{ ...btn('#facc15', '#111'), opacity: text.trim() === live ? 0.4 : 1 }}>{text.trim() || !live ? 'Show banner' : 'Remove banner'}</button>
+        {live && text.trim() && <button disabled={saving} onClick={() => save({ announcement: '' }, 'Banner removed.')} style={{ ...btn('#222', '#ddd'), marginTop: 8 }}>Remove banner</button>}
+      </div>
+
+      <div style={box}>
+        <div style={h}>🔄 Refresh every phone</div>
+        <div style={p}>You rarely need this. Phones pick up a new version by themselves the next time the app is opened. Use it only if people still see an old screen: each phone reloads once, next time it opens the app.</div>
+        <button disabled={saving} onClick={() => { if (confirm('Make every phone reload once, the next time the app is opened?')) save({ min_version: new Date(Date.now() + IST_MS).toISOString().slice(0, 16).replace('T', ' '), force_update: 'true' }, 'Done. Each phone reloads once when the app is next opened.') }} style={btn('#222', '#facc15')}>Refresh every phone once</button>
+        {settings.force_update === 'true' && <div style={{ fontSize: 12, color: '#777', marginTop: 8 }}>Last refresh: {settings.min_version || '—'}</div>}
+      </div>
+
+      <div style={{ ...box, border: `1px solid ${maintenance ? '#ef4444' : '#222'}` }}>
+        <div style={{ ...h, color: maintenance ? '#f87171' : '#fff' }}>🔧 Maintenance mode {maintenance ? 'is ON' : ''}</div>
+        <div style={p}>{maintenance ? 'Everyone except admins sees "Under Maintenance" on Home.' : 'Shows "Under Maintenance" on Home to everyone except admins. Nobody can find or book a ride. For emergencies only.'}</div>
+        <button disabled={saving} onClick={() => {
+          if (!maintenance && !confirm('CLOSE the app for all users now?\n\nThey see "Under Maintenance" until you turn it off.')) return
+          save({ maintenance_mode: maintenance ? 'false' : 'true' }, maintenance ? 'The app is open again.' : 'Maintenance mode is ON.')
+        }} style={btn(maintenance ? '#16a34a' : '#3b1212', maintenance ? '#fff' : '#f87171')}>{maintenance ? 'Open the app again' : 'Turn on maintenance mode'}</button>
       </div>
     </div>
   )
@@ -2970,39 +2623,55 @@ function AuditLogTab({ supabase, users }) {
 // ── UNPAID FARES — confirmed bookings on past rides, fare not settled ──
 function UnpaidFaresTab({ supabase }) {
   const [rows, setRows] = useState(null)
+  const [error, setError] = useState('')
+  const [days, setDays] = useState(30)
   useEffect(() => { load() }, [])
   async function load() {
-    const istNow = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
-    const today = istNow.toISOString().split('T')[0]
-    const { data } = await supabase
+    const today = istToday()
+    // Finished rides become 'completed' 2 hours after they start. This screen only looked at 'confirmed', so
+    // almost every past ride was missing. ride_fare is already the total for all seats: it was multiplied again.
+    const { data, error: e } = await supabase
       .from('bookings')
-      .select('id, rider_id, ride_fare, seats_booked, payment_status, driver_confirmed, payment_disputed_at, payment_claimed_at, created_at, rides!inner(from_location,to_location,ride_date,driver_id), profiles(full_name,phone)')
-      .eq('status', 'confirmed')
+      .select('id, rider_id, ride_fare, seats_booked, payment_status, driver_confirmed, payment_disputed_at, payment_claimed_at, created_at, rides!inner(from_location,to_location,ride_date,ride_time,driver_id,profiles(full_name,phone)), profiles(full_name,phone)')
+      .in('status', ['confirmed', 'completed'])
+      .gte('rides.ride_date', new Date(Date.now() - 180 * 86400000).toISOString().slice(0, 10))
       .lte('rides.ride_date', today)
       .order('created_at', { ascending: false })
-      .limit(500)
-    setRows((data || []).filter(b => b.payment_status !== 'paid' && !b.driver_confirmed))
+      .limit(1000)
+    setError(e?.message || '')
+    const now = istClock()
+    setRows((data || []).filter(b => !b.driver_confirmed && (b.rides.ride_date < today || (b.rides.ride_time || '') <= now))
+      .sort((a, b) => b.rides.ride_date.localeCompare(a.rides.ride_date)))
   }
   if (rows === null) return <div style={{ color: '#888', padding: 40, textAlign: 'center' }}>Loading…</div>
-  const owed = (b) => Number(b.ride_fare || 0) * (b.seats_booked || 1)
-  const totalOwed = rows.reduce((s, b) => s + owed(b), 0)
+  const since = new Date(Date.now() - days * 86400000).toISOString().slice(0, 10)
+  const shown = rows.filter(b => b.rides.ride_date >= since)
+  const disputed = (b) => b.payment_status !== 'paid' && b.payment_disputed_at && (!b.payment_claimed_at || new Date(b.payment_disputed_at) > new Date(b.payment_claimed_at))
+  const groups = [
+    ['Owner says NOT received', '#f87171', 'Call both sides. The rider says paid, the owner says no.', shown.filter(disputed)],
+    ['Rider says paid, owner has not confirmed', '#fbbf24', 'Most likely fine. The owner only has to tap Received.', shown.filter(b => !disputed(b) && b.payment_status === 'paid')],
+    ['Nobody marked it as paid', '#aaa', 'Often paid by cash or UPI without tapping "I\'ve paid". This does not prove the fare is unpaid.', shown.filter(b => !disputed(b) && b.payment_status !== 'paid')],
+  ]
+  const sum = (l) => l.reduce((t, b) => t + Number(b.ride_fare || 0), 0)
   return (
     <div>
-      <div style={{ background: '#1a0a0a', border: '1px solid #7f1d1d', borderRadius: 12, padding: 14, marginBottom: 14 }}>
-        <div style={{ fontSize: 11, color: '#f87171', fontWeight: 700 }}>🧾 UNPAID FARES (past rides)</div>
-        <div style={{ fontSize: 24, fontWeight: 900, color: '#ef4444', marginTop: 4 }}>₹{totalOwed} <span style={{ fontSize: 12, color: '#888', fontWeight: 600 }}>across {rows.length} booking{rows.length !== 1 ? 's' : ''}</span></div>
-        <div style={{ fontSize: 10, color: '#666', marginTop: 4 }}>Rider hasn't paid and the driver hasn't confirmed receipt. These are UPI-direct fares between users — not platform money.</div>
+      <div style={{ fontSize: 13, color: '#aaa', lineHeight: 1.5, marginBottom: 12 }}>Fares between riders and owners, for rides that have started. This is not CarpoolKaro's money.</div>
+      <div style={{ display: 'flex', gap: 6, marginBottom: 14 }}>
+        {[[7, '7 days'], [30, '30 days'], [180, '6 months']].map(([n, l]) => <button key={n} onClick={() => setDays(n)} style={{ flex: 1, padding: 9, borderRadius: 10, border: '1px solid #333', background: days === n ? '#facc15' : '#1a1a1a', color: days === n ? '#111' : '#aaa', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>{l}</button>)}
       </div>
-      {rows.length === 0 ? (
-        <div style={{ color: '#15803d', fontSize: 13, padding: 20, textAlign: 'center' }}>All past fares settled 🎉</div>
-      ) : rows.map(b => (
-        <div key={b.id} style={{ background: '#1a1a1a', border: '1px solid #222', borderRadius: 10, padding: '10px 12px', marginBottom: 6 }}>
-          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ fontSize: 13, fontWeight: 700, color: '#fff' }}>{b.profiles?.full_name || 'Rider'}{b.payment_disputed_at && (!b.payment_claimed_at || new Date(b.payment_disputed_at) > new Date(b.payment_claimed_at)) && <span style={{ marginLeft: 6, fontSize: 10, fontWeight: 800, color: '#fca5a5', background: '#450a0a', border: '1px solid #7f1d1d', borderRadius: 6, padding: '1px 6px' }}>DISPUTED</span>}</span>
-            <span style={{ fontSize: 14, fontWeight: 800, color: '#f87171', flexShrink: 0 }}>⏳ ₹{owed(b)}</span>
-          </div>
-          <div style={{ fontSize: 11, color: '#888', marginTop: 3 }}>{b.rides?.from_location} → {b.rides?.to_location}</div>
-          <div style={{ fontSize: 10, color: '#555', marginTop: 2 }}>{b.rides?.ride_date}{b.profiles?.phone ? ` · ${b.profiles.phone}` : ''}</div>
+      {error && <div style={{ color: '#fca5a5', fontSize: 13, marginBottom: 10 }}>Could not load: {error}</div>}
+      {!error && shown.length === 0 && <div style={{ color: '#4ade80', fontSize: 14, padding: 24, textAlign: 'center' }}>Every fare in this period is confirmed 🎉</div>}
+      {groups.map(([title, color, why, list]) => list.length > 0 && (
+        <div key={title} style={{ marginBottom: 20 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontWeight: 800, fontSize: 14, color }}><span>{title}</span><span style={{ whiteSpace: 'nowrap' }}>{list.length} · ₹{money(sum(list))}</span></div>
+          <div style={{ fontSize: 12, color: '#888', margin: '3px 0 8px' }}>{why}</div>
+          {list.map(b => (
+            <div key={b.id} style={{ background: '#1a1a1a', border: '1px solid #222', borderRadius: 10, padding: '10px 12px', marginBottom: 6 }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, fontSize: 13 }}><span><b>{b.profiles?.full_name || 'Rider'}</b> <span style={{ color: '#888' }}>to</span> <b>{b.rides?.profiles?.full_name || 'Owner'}</b></span><b style={{ color }}>₹{money(b.ride_fare)}</b></div>
+              <div style={{ fontSize: 12, color: '#999', marginTop: 3 }}>{dayLabel(b.rides.ride_date)} · {b.rides?.from_location} → {b.rides?.to_location}{b.seats_booked > 1 ? ` · ${b.seats_booked} seats` : ''}</div>
+              <div style={{ fontSize: 12, color: '#777', marginTop: 2 }}>🙋 {b.profiles?.phone || '—'} · 🚗 {b.rides?.profiles?.phone || '—'}</div>
+            </div>
+          ))}
         </div>
       ))}
     </div>
@@ -3110,7 +2779,53 @@ const POPUP_TARGETS = [
 ]
 const MAX_POPUPS = 5
 
-function HomePopupTab({ supabase }) {
+// 👁 Who saw one popup, newest first, like WhatsApp status views.
+function PopupViewers({ supabase, popup, onClose, onOpenUser }) {
+  const [rows, setRows] = useState(null)
+  const [error, setError] = useState('')
+  useEffect(() => {
+    supabase.rpc('admin_popup_viewers', { p_popup_id: String(popup.id) }).then(({ data, error: e }) => { setRows(data || []); setError(e?.message || '') })
+  }, [popup.id])
+  useBackClose(true, onClose)
+  return (
+    <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.8)', zIndex: 150, display: 'flex', alignItems: 'flex-end' }}>
+      <div role="dialog" aria-label="Who saw this popup" onClick={e => e.stopPropagation()} style={{ background: '#111', borderRadius: '20px 20px 0 0', width: '100%', maxWidth: 480, margin: '0 auto', maxHeight: '85vh', overflowY: 'auto' }}>
+        <div style={{ position: 'sticky', top: 0, background: '#111', padding: 14, borderBottom: '1px solid #222', display: 'flex', alignItems: 'center', gap: 12 }}>
+          <button onClick={onClose} style={{ background: '#222', border: 'none', color: '#facc15', borderRadius: 10, padding: '9px 14px', fontSize: 14, fontWeight: 800, cursor: 'pointer' }}>← Back</button>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ fontWeight: 800, fontSize: 14 }}>👁 Seen by {rows ? rows.length : '…'}</div>
+            <div style={{ fontSize: 12, color: '#888', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{popup.title || 'No caption'}</div>
+          </div>
+        </div>
+        <div style={{ padding: '4px 14px calc(20px + env(safe-area-inset-bottom))' }}>
+          {error ? <div style={{ color: '#fca5a5', fontSize: 13, padding: 16 }}>Could not load the list: {error}</div>
+            : rows === null ? <div style={{ color: '#888', padding: 24, textAlign: 'center' }}>Loading…</div>
+            : rows.length === 0 ? <div style={{ color: '#888', padding: 24, textAlign: 'center', fontSize: 13 }}>Nobody yet</div>
+            : rows.map(v => (
+              <div key={v.user_id} onClick={() => onOpenUser(v.user_id)} style={{ display: 'flex', alignItems: 'center', gap: 12, padding: '10px 0', borderBottom: '1px solid #1f1f1f', cursor: 'pointer' }}>
+                <div style={{ width: 40, height: 40, borderRadius: '50%', background: '#333', color: '#facc15', display: 'flex', alignItems: 'center', justifyContent: 'center', fontWeight: 800, overflow: 'hidden', flexShrink: 0 }}>
+                  {v.avatar_url ? <img src={v.avatar_url} alt="" style={{ width: '100%', height: '100%', objectFit: 'cover' }} /> : v.full_name?.[0]?.toUpperCase() || '?'}
+                </div>
+                <div style={{ flex: 1, minWidth: 0 }}>
+                  <div style={{ fontSize: 14, fontWeight: 700 }}>{v.full_name || 'No name'}</div>
+                  <div style={{ fontSize: 12, color: '#888' }}>{ROLE_META[v.role]?.short || 'No role'} · {v.city || 'Hyderabad'}</div>
+                </div>
+                <div style={{ textAlign: 'right', fontSize: 12, color: '#aaa', flexShrink: 0 }}>
+                  {v.earlier ? 'Seen earlier' : fmtIST(v.seen_at)}
+                  {v.clicked_at && <div style={{ color: '#4ade80', marginTop: 2 }}>👆 tapped button</div>}
+                </div>
+              </div>
+            ))}
+          {rows?.some(v => v.earlier) && <div style={{ fontSize: 12, color: '#777', marginTop: 12, lineHeight: 1.5 }}>"Seen earlier": they saw it before views were recorded, so the exact time is not known.</div>}
+        </div>
+      </div>
+    </div>
+  )
+}
+
+function HomePopupTab({ supabase, onOpenUser }) {
+  const [counts, setCounts] = useState(null)      // { popupId: { seen, clicked } }, null = 27 not run
+  const [viewing, setViewing] = useState(null)
   const [list, setList] = useState(null)
   const [file, setFile] = useState(null)
   const [preview, setPreview] = useState('')
@@ -3125,6 +2840,7 @@ function HomePopupTab({ supabase }) {
 
   useEffect(() => { load() }, [])
   async function load() {
+    supabase.rpc('admin_popup_counts').then(({ data, error }) => setCounts(error ? null : Object.fromEntries((data || []).map(c => [c.popup_id, c]))))
     const { data } = await supabase.from('app_settings').select('value').eq('key', 'home_popup').maybeSingle()
     let v = []
     try { v = data?.value ? JSON.parse(data.value) : [] } catch (_) {}
@@ -3197,6 +2913,9 @@ function HomePopupTab({ supabase }) {
               <div style={{ marginTop: 2 }}>👥 {POPUP_TARGETS.find(t => t[0] === (p.target || 'all'))?.[1] || p.target}{p.city && p.city !== 'all' ? ` · 🏙️ ${p.city}` : ''}{p.role === 'owners' ? ' · 🚗 owners' : p.role === 'riders' ? ' · 🙋 riders' : ''}</div>
               {p.link && <div>🔗 {p.cta || 'Open'} → {p.link}</div>}
               <div style={{ color: expired(p) ? '#f87171' : '#888' }}>⏱ {p.until ? (expired(p) ? `expired ${p.until}` : `until ${p.until}`) : 'no end date'}</div>
+              <button onClick={() => setViewing(p)} aria-label="Who saw this popup" style={{ marginTop: 6, marginRight: 8, padding: '6px 12px', background: '#0c2a4d', color: '#93c5fd', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
+                👁 {counts?.[p.id]?.seen ?? 0} seen{counts?.[p.id]?.clicked ? ` · 👆 ${counts[p.id].clicked}` : ''}
+              </button>
               <button onClick={() => remove(p)} disabled={busy} style={{ marginTop: 6, padding: '6px 12px', background: '#7f1d1d', color: '#fca5a5', border: 'none', borderRadius: 8, fontSize: 11, fontWeight: 700, cursor: 'pointer' }}>Remove</button>
             </div>
           </div>
@@ -3205,6 +2924,8 @@ function HomePopupTab({ supabase }) {
           A user sees at most one popup per app open — the first one above they haven't seen that matches their device. Order = publish order.
         </div>
       </div>
+
+      {viewing && <PopupViewers supabase={supabase} popup={viewing} onClose={() => setViewing(null)} onOpenUser={onOpenUser} />}
 
       {/* New popup */}
       <div style={{ background: '#111', borderRadius: 14, padding: 14, border: '1px solid #222' }}>
@@ -3255,11 +2976,36 @@ function HomePopupTab({ supabase }) {
 }
 
 // ── COMMUTES — where users live and work, who filled the form, custom areas to add to zones ──
-function CommutesTab({ supabase, users }) {
+function CommutesTab({ supabase, users, onOpenUser }) {
   const [allRows, setAllRows] = useState(null)
   const [cityFilter, setCityFilter] = useState('all')
+  const [cityIssues, setCityIssues] = useState([])
+  const [busyAll, setBusyAll] = useState(false)
   useEffect(() => { load() }, [])
+  async function fixCity(r, action) {
+    const q = action === 'restore'
+      ? `Set ${r.full_name}'s city back to ${r.commute_city}?\n\nTheir commute and rides stay as they are, in ${r.commute_city}.`
+      : `Ask ${r.full_name} for a new commute in ${r.profile_city}?\n\n${r.wrong_rides ? `${r.wrong_rides} upcoming auto-posted ride(s) are removed, except ones with a rider. ` : ''}The app asks them the next time they open it.`
+    if (!confirm(q)) return
+    const { data, error } = await supabase.rpc('admin_fix_commute_city', { p_user_id: r.user_id, p_action: action })
+    if (error || !data?.success) { alert(data?.message || 'Could not change it: ' + (error?.message || 'unknown error')); return }
+    supabase.rpc('log_admin_action', { p_action: 'fix_commute_city', p_target: r.user_id, p_details: { action, ...data } }).then(() => {}, () => {})
+    load()
+  }
+  async function fixAllTimes(list) {
+    if (!confirm(`Change "leave office" from AM to PM for all ${list.length} people in this list?\n\nEach one gets a notification and can change it back. Rides that already have a rider are not moved.`)) return
+    setBusyAll(true)
+    let ok = 0, left = 0
+    for (const r of list) {
+      const { data, error } = await supabase.rpc('admin_fix_evening_time', { p_user_id: r.user_id })
+      if (!error && data?.success) { ok++; left += data.rides_with_bookings || 0 }
+    }
+    supabase.rpc('log_admin_action', { p_action: 'fix_evening_time_all', p_target: null, p_details: { ok, of: list.length } }).then(() => {}, () => {})
+    setBusyAll(false); load()
+    alert(`✅ Changed ${ok} of ${list.length}.${left ? `\n\n${left} ride(s) with bookings were left at the old time. Call those owners.` : ''}`)
+  }
   async function load() {
+    supabase.rpc('admin_commute_city_issues').then(({ data }) => setCityIssues(data || []))
     const { data, error } = await supabase.from('commute_schedules').select('*').order('updated_at', { ascending: false })
     if (error) { console.error('commutes load:', error.message); alert('Could not load commutes: ' + error.message + '\n\nRun 13_admin_commutes.sql if you have not.') }
     setAllRows(data || [])
@@ -3298,7 +3044,29 @@ function CommutesTab({ supabase, users }) {
     if (r.home_custom) { const k = r.home_label; customMap[k] = customMap[k] || { n: 0, who: [] }; customMap[k].n++; customMap[k].who.push(byId[r.user_id]?.full_name || '?') }
     if (r.office_custom) { const k = r.office_label; customMap[k] = customMap[k] || { n: 0, who: [] }; customMap[k].n++; customMap[k].who.push(byId[r.user_id]?.full_name || '?') }
   })
-  const customs = Object.entries(customMap).sort((a, b) => b[1].n - a[1].n)
+  // Only names the app still does not know in that user's city. Typed names it recognises already match rides.
+  const known = new Set()
+  rows.forEach(r => [r.home_custom && r.home_label, r.office_custom && r.office_label].forEach(l => { if (l) { const c = byId[r.user_id]?.city; if (resolveArea(c, l)?.city === cityKeyFor(c)) known.add(l) } }))
+  const customs = Object.entries(customMap).filter(([k]) => !known.has(k)).sort((a, b) => b[1].n - a[1].n)
+
+  const pinned = (r) => r.home_lat != null && r.office_lat != null
+  const ownersNoPin = owners.filter(r => !pinned(r)), ridersPinned = riders.filter(pinned).length
+  const wrongTime = rows.filter(r => eveningLooksAM(r.morning_time, r.evening_time))
+  // One person with a WhatsApp button. Tap the name to open their page.
+  const Person = ({ u, sub, text, children }) => {
+    const wa = waLink(u?.phone, text)
+    return (
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', borderBottom: '1px solid #1f1f1f' }}>
+        <div onClick={() => u && onOpenUser(u)} style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
+          <div style={{ fontSize: 13, color: '#ddd', fontWeight: 600 }}>{u?.full_name || u?.email || 'Unknown'}</div>
+          {sub && <div style={{ fontSize: 11, color: '#888' }}>{sub}</div>}
+        </div>
+        {children}
+        {wa && <a href={wa} target="_blank" rel="noreferrer" style={{ background: '#052e16', color: '#4ade80', borderRadius: 8, padding: '7px 10px', fontSize: 12, fontWeight: 700, textDecoration: 'none', whiteSpace: 'nowrap' }}>💬 WhatsApp</a>}
+      </div>
+    )
+  }
+  const first = (u) => (u?.full_name || '').trim().split(' ')[0] || 'there'
 
   const Card = ({ title, children, color = '#facc15' }) => (
     <div style={{ background: '#111', borderRadius: 14, padding: 14, marginBottom: 12, border: '1px solid #222' }}>
@@ -3355,12 +3123,54 @@ function CommutesTab({ supabase, users }) {
         ))}
       </div>
 
+      {cityIssues.length > 0 && (
+        <Card title={`📍 COMMUTE IS IN ANOTHER CITY · ${cityIssues.length}`} color="#f87171">
+          <div style={{ fontSize: 12, color: '#aaa', marginBottom: 6, lineHeight: 1.5 }}>Until now, saving Edit Profile could switch people to Hyderabad by mistake. If someone still lives where their commute is, set the city back. If they really moved, ask for a new commute. Not sure? WhatsApp them first.</div>
+          {cityIssues.map(r => (
+            <div key={r.user_id} style={{ padding: '10px 0', borderBottom: '1px solid #1f1f1f' }}>
+              <Person u={byId[r.user_id] || r} sub={`${r.role === 'rider' ? '🙋' : '🚗'} ${r.home_label} → ${r.office_label}`} text={`Hi ${first(r)}, this is Sairam from CarpoolKaro. Your app says ${r.profile_city}, but your commute is in ${r.commute_city}. Which city are you in now?`} />
+              <div style={{ fontSize: 12, color: '#fca5a5', margin: '6px 0 8px' }}>Profile: {r.profile_city} · Commute: {r.commute_city}{r.wrong_rides ? ` · ${r.wrong_rides} rides in the wrong city` : ''}</div>
+              {r.asked ? <div style={{ fontSize: 12, color: '#fbbf24' }}>⏳ Asked. They set it when they next open the app.</div> : (
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button onClick={() => fixCity(r, 'restore')} style={{ flex: 1, padding: 9, background: '#facc15', color: '#111', border: 'none', borderRadius: 8, fontSize: 12, fontWeight: 800, cursor: 'pointer' }}>Set city to {r.commute_city}</button>
+                  <button onClick={() => fixCity(r, 'ask')} style={{ flex: 1, padding: 9, background: '#222', color: '#fff', border: '1px solid #333', borderRadius: 8, fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>Ask new commute</button>
+                </div>
+              )}
+            </div>
+          ))}
+        </Card>
+      )}
+
+      {wrongTime.length > 0 && (
+        <Card title={`🕕 EVENING TIME LOOKS WRONG · ${wrongTime.length}`} color="#f87171">
+          <div style={{ fontSize: 12, color: '#888', marginBottom: 6, lineHeight: 1.5 }}>They leave office in the early morning, so AM was probably picked instead of PM. An owner's evening ride is then posted at the wrong time and nobody finds it.</div>
+          {wrongTime.length > 1 && <button onClick={() => fixAllTimes(wrongTime)} disabled={busyAll} style={{ width: '100%', padding: 11, marginBottom: 6, background: '#facc15', color: '#111', border: 'none', borderRadius: 10, fontSize: 13, fontWeight: 800, cursor: 'pointer' }}>{busyAll ? 'Changing…' : `Change all ${wrongTime.length} to PM`}</button>}
+          {wrongTime.map(r => (
+            <Person key={r.user_id} u={byId[r.user_id]} sub={`${isOwner(r) ? '🚗' : '🙋'} leaves home ${fmtHHMM(r.morning_time)}, office ${fmtHHMM(r.evening_time)}`}>
+              <button onClick={async () => { if (await fixEveningTime(r, byId[r.user_id]?.full_name)) load() }} style={{ background: '#facc15', color: '#111', border: 'none', borderRadius: 8, padding: '7px 10px', fontSize: 12, fontWeight: 800, cursor: 'pointer', whiteSpace: 'nowrap' }}>→ {fmtHHMM(plus12(r.evening_time))}</button>
+            </Person>
+          ))}
+        </Card>
+      )}
+
+      <Card title="📍 EXACT SPOTS ON THE MAP" color="#4ade80">
+        <Row k="🚗 Owners with both spots set" v={`${owners.length - ownersNoPin.length} of ${owners.length}`} />
+        <Row k="🙋 Riders with both spots set" v={`${ridersPinned} of ${riders.length}`} />
+        {ownersNoPin.length > 0 && (
+          <details style={{ marginTop: 10 }}>
+            <summary style={{ fontSize: 13, color: '#facc15', fontWeight: 700, cursor: 'pointer' }}>Owners still missing a spot ({ownersNoPin.length})</summary>
+            {ownersNoPin.map(r => <Person key={r.user_id} u={byId[r.user_id]} sub={`${r.home_label} → ${r.office_label}`}
+              text={`Hi ${first(byId[r.user_id])}, this is Sairam from CarpoolKaro. Your rides are posted every working day, but riders can't see exactly where you pick up. Please set your pickup spot on the map once: https://app.carpoolkaro.com/commute?pins=1`} />)}
+          </details>
+        )}
+      </Card>
+
       <Card title={`✏️ CUSTOM AREAS TO REVIEW · ${customs.length}`} color={customs.length ? '#f97316' : '#4ade80'}>
         {customs.length === 0 ? (
-          <div style={{ fontSize: 12, color: '#4ade80' }}>None — every commute uses a known area.</div>
+          <div style={{ fontSize: 12, color: '#4ade80' }}>None. Every typed area is recognised.</div>
         ) : (<>
           <div style={{ fontSize: 10, color: '#888', marginBottom: 8, lineHeight: 1.5 }}>
-            Typed by users with "Other". Add the common ones to the right zone in <code>src/lib/cities.js</code> so they match rides by zone.
+            Typed by users and not on our map of areas, so they only match rides with the same words. Tell your developer about the ones that repeat.
           </div>
           {customs.map(([name, { n, who }]) => <Row key={name} k={name} v={n} sub={`· ${[...new Set(who)].slice(0, 3).join(', ')}`} />)}
         </>)}
@@ -3382,8 +3192,9 @@ function CommutesTab({ supabase, users }) {
 
       <Card title={`🚗 OWNERS WHO HAVEN'T FILLED THE FORM · ${notFilledOwners}`} color="#f97316">
         <div style={{ fontSize: 10, color: '#888', marginBottom: 8 }}>No commute = no auto-posted rides. Worth a personal nudge.</div>
-        {notFilled.filter(u => ['driver', 'both'].includes(u.role)).slice(0, 30).map(u => (
-          <Row key={u.id} k={u.full_name || u.email} v={u.phone || '—'} sub={u.last_seen_at ? `· seen ${new Date(u.last_seen_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}` : '· never seen'} />
+        {notFilled.filter(u => ['driver', 'both'].includes(u.role)).map(u => (
+          <Person key={u.id} u={u} sub={u.last_seen_at ? `last opened ${new Date(u.last_seen_at).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })}` : 'never opened the app'}
+            text={`Hi ${first(u)}, this is Sairam from CarpoolKaro. Set your daily route once and we post your rides for you. You approve who joins, and riders pay you directly: https://app.carpoolkaro.com/commute`} />
         ))}
         {notFilledOwners === 0 && <div style={{ fontSize: 12, color: '#4ade80' }}>Every car owner has a commute saved 🎉</div>}
       </Card>

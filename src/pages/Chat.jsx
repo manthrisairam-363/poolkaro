@@ -75,6 +75,29 @@ const QUICK_DRIVER = [
   '🙏 Thanks, ride complete!',
 ]
 
+// Before the owner approves, "I booked your ride" and "I'm walking to the pickup" are not true yet.
+const QUICK_RIDER_PENDING = [
+  '👋 Hi! I requested a seat in your ride',
+  '🙏 Could you please approve my request?',
+  '📍 What\'s the exact pickup point?',
+  '🕐 What time do you start?',
+]
+const QUICK_DRIVER_PENDING = [
+  '👋 Hi! I got your request',
+  '📍 Where\'s your pickup point?',
+  '⏳ I\'ll confirm in some time',
+]
+
+// What the chat header says for each booking status. It used to say "confirmed" for everything except cancelled.
+const STATUS = {
+  pending:   { label: 'Waiting for approval', bg: '#3b2a05', color: '#fbbf24' },
+  confirmed: { label: 'Confirmed',            bg: '#052e16', color: '#4ade80' },
+  completed: { label: 'Ride completed',       bg: '#0c2a4d', color: '#60a5fa' },
+  declined:  { label: 'Declined',             bg: '#3b0000', color: '#f87171' },
+  expired:   { label: 'Request expired',      bg: '#262626', color: '#9ca3af' },
+  cancelled: { label: 'Cancelled',            bg: '#3b0000', color: '#f87171' },
+}
+
 export default function Chat() {
   const { bookingId } = useParams()
   const { user } = useAuth()
@@ -155,6 +178,7 @@ export default function Chat() {
       otherPhone: other?.phone,
       otherId,
       isDriver,          // this user drives the ride
+      status: b.status,
       isCancelled: b.status === 'cancelled',
     })
 
@@ -212,6 +236,19 @@ export default function Chat() {
       })
 
     return () => { supabase.removeChannel(channel) }
+  }, [loading, bookingId])
+
+  // Keep the status in the header right while the chat is open (the owner may approve meanwhile).
+  useEffect(() => {
+    if (loading) return
+    async function check() {
+      if (document.visibilityState !== 'visible') return
+      const { data } = await supabase.from('bookings').select('status').eq('id', bookingId).maybeSingle()
+      if (data?.status) setInfo(i => (!i || i.status === data.status ? i : { ...i, status: data.status, isCancelled: data.status === 'cancelled' }))
+    }
+    const t = setInterval(check, 15000)
+    document.addEventListener('visibilitychange', check)
+    return () => { clearInterval(t); document.removeEventListener('visibilitychange', check) }
   }, [loading, bookingId])
 
   // Polling fallback — every 4 seconds fetch new messages
@@ -615,10 +652,15 @@ export default function Chat() {
         </div>
 
         <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-          <span style={{ background: info?.isCancelled ? '#3b0000' : '#052e16', padding: '4px 10px', borderRadius: 20, fontSize: 11, color: info?.isCancelled ? '#f87171' : '#4ade80', fontWeight: 700 }}>
-            ● {info?.isCancelled ? 'cancelled' : 'confirmed'}
+          <span style={{ background: (STATUS[info?.status] || STATUS.expired).bg, padding: '4px 10px', borderRadius: 20, fontSize: 11, color: (STATUS[info?.status] || STATUS.expired).color, fontWeight: 700 }}>
+            ● {STATUS[info?.status]?.label || info?.status}
           </span>
         </div>
+        {info?.status === 'pending' && (
+          <div style={{ fontSize: 12, color: '#d6b25e', marginTop: 8, lineHeight: 1.4 }}>
+            {info.isDriver ? 'This rider has no seat yet. Approve or decline the request on your ride card on Home.' : 'Your seat is not confirmed yet. The car owner still has to approve it.'}
+          </div>
+        )}
       </div>
 
       {/* Safety bar */}
@@ -664,9 +706,9 @@ export default function Chat() {
       {/* Quick replies — vertical list, tap to send instantly.
           Shown automatically for the first couple messages, and any time the
           user taps the 💬 Quick button. */}
-      {!info?.isCancelled && (msgs.length < 3 || showQuick) && !recording && (
+      {!['cancelled', 'declined', 'expired'].includes(info?.status) && (msgs.length < 3 || showQuick) && !recording && (
         <div style={{ padding: '8px 10px', display: 'flex', flexDirection: 'column', gap: 6, flexShrink: 0, maxHeight: 200, overflowY: 'auto' }}>
-          {(info?.isDriver ? QUICK_DRIVER : QUICK_RIDER).map(q => (
+          {(info?.status === 'pending' ? (info.isDriver ? QUICK_DRIVER_PENDING : QUICK_RIDER_PENDING) : (info?.isDriver ? QUICK_DRIVER : QUICK_RIDER)).map(q => (
             <button key={q} onClick={() => { sendQuick(q); setShowQuick(false) }}
               style={{ background: '#1a1a1a', border: '1px solid #2a2a2a', color: '#ddd', padding: '10px 14px', borderRadius: 12, fontSize: 13, cursor: 'pointer', textAlign: 'left', width: '100%' }}>
               {q}

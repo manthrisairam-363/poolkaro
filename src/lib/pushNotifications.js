@@ -37,6 +37,10 @@ async function saveSubscription(userId, subscription) {
     auth: j.keys?.auth,
     updated_at: new Date().toISOString(),
   }
+  // The database moves this device to the signed-in account (30_push_fixes.sql). Without it, a phone or browser
+  // that another account used before could not be saved, and kept showing that other account's alerts.
+  const { data: saved, error: rpcError } = await supabase.rpc('save_push_subscription', { p_endpoint: row.endpoint, p_p256dh: row.p256dh, p_auth: row.auth })
+  if (!rpcError) return saved === true
   let { error } = await supabase.from('push_subscriptions').upsert(row, { onConflict: 'endpoint' })
   if (error) {
     // Most likely an old row for this user is in the way. Clear this user's rows and save again.
@@ -120,6 +124,19 @@ export async function registerPushNotifications(userId, { interactive = false, f
     console.error('Push registration failed:', err)
     return 'off'
   }
+}
+
+// On sign-out: this device stops getting this account's alerts. Never blocks signing out for long.
+export async function removePushFromDevice() {
+  if (!supported()) return
+  const work = (async () => {
+    const reg = await navigator.serviceWorker.getRegistration()
+    const sub = reg && (await reg.pushManager.getSubscription())
+    if (!sub) return
+    await supabase.from('push_subscriptions').delete().eq('endpoint', sub.endpoint)
+    await sub.unsubscribe()
+  })().catch(() => {})
+  await Promise.race([work, new Promise(r => setTimeout(r, 2500))])
 }
 
 // Tap-initiated enable / refresh. Always prompts and always re-creates the

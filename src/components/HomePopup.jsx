@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../lib/AuthContext'
 import { detectPlatform } from '../lib/platform'
+import { supabase } from '../lib/supabase'
 
 // Admin-published image popups on Home (greetings, offers, festival wishes,
 // device-specific install guidance).
@@ -39,6 +40,25 @@ export function popupMatchesUser(p, profile) {
   return true
 }
 
+// The first live popup this user should still see on this device (or undefined).
+export function nextPopup(popups, profile) {
+  return (Array.isArray(popups) ? popups : []).find(p => {
+    if (!p?.id || !p.image_url || isExpired(p)) return false
+    if (!popupMatchesDevice(p.target)) return false
+    if (!popupMatchesUser(p, profile)) return false
+    try { if (localStorage.getItem(`ck_popup_seen_${p.id}`)) return false } catch (_) {}
+    return true
+  })
+}
+
+// Tell the server who saw the popup, for the 👁 list in Admin → Home Popup. Never blocks the user;
+// if it fails (offline), it is sent the next time they open Home.
+function report(popupId, userId, action) {
+  supabase.rpc('record_popup_view', { p_popup_id: String(popupId), p_action: action }).then(({ data, error }) => {
+    if (!error && data === true) { try { localStorage.setItem(`ck_popup_sent_${popupId}_${userId}`, '1') } catch (_) {} }
+  }, () => {})
+}
+
 export default function HomePopup({ popups }) {
   const { user, profile } = useAuth()
   const navigate = useNavigate()
@@ -49,25 +69,33 @@ export default function HomePopup({ popups }) {
     let tourDone = true
     try { tourDone = !!localStorage.getItem(`ck_tour_${user.id}`) } catch (_) {}
     if (!tourDone) return
-    const next = popups.find(p => {
-      if (!p?.id || !p.image_url || isExpired(p)) return false
-      if (!popupMatchesDevice(p.target)) return false
-      if (!popupMatchesUser(p, profile)) return false
-      try { if (localStorage.getItem(`ck_popup_seen_${p.id}`)) return false } catch (_) {}
-      return true
-    })
+    const next = nextPopup(popups, profile)
     if (!next) return
-    const t = setTimeout(() => setPopup(next), 800)
+    const t = setTimeout(() => { setPopup(next); report(next.id, user.id, 'seen') }, 800)
     return () => clearTimeout(t)
   }, [popups, user?.id, profile?.city, profile?.role])
 
+  // Popups this person already saw before views were recorded: report them once, marked "earlier".
+  useEffect(() => {
+    if (!Array.isArray(popups) || !user?.id) return
+    popups.forEach(p => {
+      try {
+        const seen = p?.id && localStorage.getItem(`ck_popup_seen_${p.id}`)
+        if (!seen || (seen !== '1' && seen !== user.id)) return      // not seen, or seen by another account on this phone
+        if (localStorage.getItem(`ck_popup_sent_${p.id}_${user.id}`)) return
+        report(p.id, user.id, 'earlier')
+      } catch (_) {}
+    })
+  }, [popups, user?.id])
+
   function close() {
-    if (popup?.id) { try { localStorage.setItem(`ck_popup_seen_${popup.id}`, '1') } catch (_) {} }
+    if (popup?.id) { try { localStorage.setItem(`ck_popup_seen_${popup.id}`, user.id) } catch (_) {} }
     setPopup(null)
   }
 
   function go() {
     const link = popup?.link?.trim()
+    if (popup?.id && link) report(popup.id, user.id, 'clicked')
     close()
     if (!link) return
     if (link.startsWith('/')) navigate(link)

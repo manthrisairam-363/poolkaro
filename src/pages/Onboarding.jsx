@@ -56,6 +56,7 @@ export default function Onboarding() {
   const [form, setForm] = useState({
     role: '',
     full_name: '',
+    city: '',            // no default: Hyderabad was pre-selected, so people elsewhere who missed it ended up there
     phone: user?.phone?.replace('+91', '') || '',
     email: user?.email || '',
     vehicle_model: '',
@@ -120,7 +121,7 @@ export default function Onboarding() {
       upi_id: form.upi_id || null,
       onboarding_complete: true,
       consent_given: form.consent_given || false,
-      city: form.city || 'Hyderabad',
+      city: form.city,
       referred_by: referrerId ? referralCode : null,
     }
 
@@ -173,6 +174,7 @@ export default function Onboarding() {
       if (!form.phone?.trim()) { setError('Phone number is required'); return }
       const digits = form.phone.replace(/\D/g, '')
       if (digits.length !== 10) { setError('Enter a valid 10-digit phone number'); return }
+      if (!form.city) { setError('Please select your city'); return }
       if (!/^[6-9]/.test(digits)) { setError('Enter a valid Indian mobile number'); return }
 
       // Check for duplicate phone number
@@ -270,7 +272,8 @@ export default function Onboarding() {
             <label style={s.label}>Phone Number *</label>
             <input style={s.input} placeholder="10-digit mobile number" value={form.phone} onChange={e => set('phone', e.target.value)} readOnly={!!user?.phone} />
             <label style={s.label}>Your City *</label>
-            <select style={{ ...s.input, background: '#1a1a1a', color: '#fff' }} value={form.city || 'Hyderabad'} onChange={e => set('city', e.target.value)}>
+            <select style={{ ...s.input, background: '#1a1a1a', color: '#fff' }} value={form.city} onChange={e => set('city', e.target.value)}>
+              <option value="" disabled>Select your city</option>
               {CITY_NAMES.map(c => (
                 <option key={c} value={c}>{c}</option>
               ))}

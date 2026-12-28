@@ -47,8 +47,11 @@ export default function Profile() {
   const [verifyError, setVerifyError] = useState('')
   const [verifySuccess, setVerifySuccess] = useState('')
 
-  const [form, setForm] = useState({
+  // The form always starts from the saved profile. City was missing here, so the dropdown showed
+  // Hyderabad for everyone and saving ANY edit moved Delhi, Pune... users to Hyderabad.
+  const formFromProfile = () => ({
     full_name: profile?.full_name || '',
+    city: profile?.city || '',
     phone: profile?.phone || '',
     vehicle_model: profile?.vehicle_model || '',
     vehicle_number: profile?.vehicle_number || '',
@@ -58,6 +61,8 @@ export default function Profile() {
     emergency_contact_name: profile?.emergency_contact_name || '',
     emergency_contact_phone: profile?.emergency_contact_phone || '',
   })
+  const [form, setForm] = useState(formFromProfile)
+  const startEdit = () => { setForm(formFromProfile()); setEditing(true) }
   const set = (k, v) => setForm(f => ({ ...f, [k]: v }))
   const toggleSection = (s) => setOpenSection(prev => prev === s ? null : s)
 
@@ -78,10 +83,16 @@ export default function Profile() {
   })()
 
   async function saveProfile() {
+    if (!form.city) { alert('Please select your city'); return }
+    const oldCity = profile?.city || 'Hyderabad'
+    if (form.city !== oldCity && profile?.commute_setup_done) {
+      const owner = form.role !== 'rider'
+      if (!confirm(`Change your city from ${oldCity} to ${form.city}?\n\nYour saved home and office are for ${oldCity}, so we will ask you to set them again for ${form.city}.${owner ? '\n\nRides we auto-posted for you that nobody has requested will be removed.' : ''}`)) return
+    }
     setLoading(true)
     const { error } = await supabase.from('profiles').update({
       full_name: form.full_name, phone: form.phone,
-      city: form.city || 'Hyderabad',
+      city: form.city,
       vehicle_model: form.vehicle_model || null,
       vehicle_number: form.vehicle_number?.toUpperCase() || null,
       upi_id: form.upi_id || null, role: form.role,
@@ -90,7 +101,8 @@ export default function Profile() {
       emergency_contact_phone: form.emergency_contact_phone || null,
     }).eq('id', user.id)
     setLoading(false)
-    if (!error) { fetchProfile(user.id); setEditing(false); setSuccess('Saved! ✅'); setTimeout(() => setSuccess(''), 3000) }
+    if (error) { alert('Could not save: ' + error.message); return }
+    fetchProfile(user.id); setEditing(false); setSuccess('Saved! ✅'); setTimeout(() => setSuccess(''), 3000)
   }
 
   async function uploadPhoto(e) {
@@ -194,6 +206,7 @@ export default function Profile() {
             // Admin alerts open the matching admin screen (they used to fall through to Home).
             const adminUrl = profile?.is_admin ? adminAlertTarget(t) : null
             if (adminUrl) { navigate(adminUrl); return }
+            if (/on your route|going your way/i.test(t)) { navigate('/?day=next'); return }
             if (bId && (t.startsWith('💬') || t.includes('📍') || t.includes('📡'))) navigate(`/chat/${bId}`)
             else if (bId && (n?.type === 'rating' || t.toLowerCase().includes('rate'))) navigate(`/live/${bId}?rate=true`)
             else if (bId && (n?.type === 'ride_start' || t.toLowerCase().includes('started'))) navigate(`/live/${bId}`)
@@ -313,7 +326,7 @@ export default function Profile() {
                   <div style={{ fontWeight: 700, fontSize: 14 }}>{profile?.city || 'Hyderabad'}</div>
                 </div>
               </div>
-              <button onClick={() => { setOpenSection('personal'); setEditing(true) }} style={{ background: '#111', color: '#fff', border: 'none', borderRadius: 8, padding: '6px 12px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
+              <button onClick={() => { setOpenSection('personal'); startEdit() }} style={{ background: '#111', color: '#fff', border: 'none', borderRadius: 8, padding: '6px 12px', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}>
                 Change
               </button>
             </div>
@@ -341,7 +354,7 @@ export default function Profile() {
                       </button>
                     )}
                   </div>
-                  <button onClick={() => setEditing(true)} style={{ width: '100%', padding: 11, background: '#111', color: '#fff', border: 'none', borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: 'pointer', marginTop: 8 }}>✏️ Edit Details</button>
+                  <button onClick={startEdit} style={{ width: '100%', padding: 11, background: '#111', color: '#fff', border: 'none', borderRadius: 10, fontSize: 13, fontWeight: 700, cursor: 'pointer', marginTop: 8 }}>✏️ Edit Details</button>
                 </>
               ) : (
                 <>
@@ -349,7 +362,8 @@ export default function Profile() {
                   <span style={lbl}>Full Name</span><input style={inp} value={form.full_name} onChange={e => set('full_name', e.target.value)} />
                   <span style={lbl}>Phone</span><input style={inp} value={form.phone} onChange={e => set('phone', e.target.value)} type="tel" />
                   <span style={lbl}>City</span>
-                  <select style={inp} value={form.city || 'Hyderabad'} onChange={e => set('city', e.target.value)}>
+                  <select style={inp} value={form.city} onChange={e => set('city', e.target.value)}>
+                    <option value="" disabled>Select your city</option>
                     {CITY_NAMES.map(c => (
                       <option key={c} value={c}>{c}</option>
                     ))}
