@@ -1,71 +1,16 @@
 import { useState, useEffect, useRef } from 'react'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
-import { getZones, cityKeyFor, resolveArea } from '../lib/cities'
+import { cityKeyFor } from '../lib/cities'
 import { eveningLooksAM, plus12 } from '../lib/commuteTime'
 import { formatTime } from '../lib/utils'
-import { PointField, writeWithFallback, sameSpot, SAME_SPOT_MSG } from './PickupPoints'
+import { writeWithFallback, sameSpot, SAME_SPOT_MSG } from './PickupPoints'
+import SpotField, { outsideCity } from './SpotField'
 
-const slug = s => (s || '').toLowerCase().trim().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 const DAYS = [['Mon', 1], ['Tue', 2], ['Wed', 3], ['Thu', 4], ['Fri', 5], ['Sat', 6], ['Sun', 7]]
-
-function AreaField({ label, zones, value, onChange, city }) {
-  const isOther = value?.custom
-  return (
-    <div style={{ marginBottom: 14 }}>
-      <label style={{ fontSize: 12, fontWeight: 600, color: '#aaa', marginBottom: 5, display: 'block' }}>{label}</label>
-      <select
-        value={isOther ? '__other__' : (value?.label || '')}
-        onChange={e => {
-          const v = e.target.value
-          if (v === '__other__') { onChange({ custom: true, label: '', area: '', zone: null }); return }
-          if (!v) { onChange(null); return }
-          let zone = null
-          for (const z of Object.keys(zones)) if (zones[z].includes(v)) { zone = z; break }
-          onChange({ custom: false, label: v, area: slug(v), zone })
-        }}
-        style={{ width: '100%', padding: '12px 14px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14 }}
-      >
-        <option value="">Select area…</option>
-        {Object.keys(zones).map(z => (
-          <optgroup key={z} label={z}>
-            {zones[z].map(a => <option key={a} value={a}>{a}</option>)}
-          </optgroup>
-        ))}
-        <option value="__other__">✏️ Other — type my own</option>
-      </select>
-      {isOther && (() => {
-        // If what they type IS a known area (ignoring case/spaces/punctuation),
-        // snap to it so it gets a zone and matches rides — people type
-        // "ghatkesar" rather than scroll 80 options.
-        const typed = (value?.label || '').trim()
-        const hit = typed.length >= 3 ? resolveArea(city, typed, { exactOnly: true }) : null
-        const known = hit && hit.city === cityKeyFor(city) ? { label: hit.name, zone: hit.zone } : null
-        return (
-          <>
-            <input
-              autoFocus
-              placeholder="Type your area / locality"
-              value={value?.label || ''}
-              onChange={e => onChange({ custom: true, label: e.target.value, area: slug(e.target.value), zone: null })}
-              style={{ width: '100%', padding: '12px 14px', marginTop: 8, background: '#222', border: `1.5px solid ${known ? '#4ade80' : '#facc15'}`, borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }}
-            />
-            {known && (
-              <button type="button" onClick={() => onChange({ custom: false, label: known.label, area: slug(known.label), zone: known.zone })}
-                style={{ marginTop: 6, background: 'rgba(74,222,128,0.12)', border: '1px solid #4ade80', color: '#4ade80', borderRadius: 8, padding: '6px 10px', fontSize: 12, fontWeight: 700, cursor: 'pointer' }}>
-                ✓ Use "{known.label}" ({known.zone})
-              </button>
-            )}
-          </>
-        )
-      })()}
-    </div>
-  )
-}
 
 export default function CommuteSetup({ mode = 'existing', onDone }) {
   const { user, profile, fetchProfile } = useAuth()
-  const zones = getZones(cityKeyFor(profile?.city))
   const isCarOwner = profile?.role === 'driver' || profile?.role === 'both'
 
   const [home, setHome] = useState(null)
@@ -123,7 +68,7 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
   async function save(eveningAnswer) {
     setError('')
     const eveningTime = eveningAnswer || evening
-    if (!home?.label?.trim() || !office?.label?.trim()) { setError('Please choose your home and office areas'); return }
+    if (!home?.label?.trim() || !office?.label?.trim()) { setError(`Set your ${!home?.label?.trim() ? 'home' : 'office'} on the map`); return }
     if (home.area === office.area) { setError('Home and office areas cannot be the same'); return }
     if (days.length === 0) { setError('Select at least one working day'); return }
     if (isCarOwner) {
@@ -131,6 +76,7 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
       if (!f || f <= 0) { setError('Enter the usual fare you charge per seat (₹)'); return }
       if (f > 2000) { setError('That fare looks too high — enter the per-seat fare in ₹'); return }
     }
+    if (outsideCity(homePin, profile?.city) || outsideCity(officePin, profile?.city)) { setError(`Your home or office pin is outside ${profile?.city || 'Hyderabad'}. Move it, or change your city in Profile first.`); return }
     if (sameSpot(homePin, officePin)) { setError(SAME_SPOT_MSG.replace('pickup and drop', 'home and office')); return }
     if (!eveningAnswer && eveningLooksAM(morning, evening)) { setAskEvening(true); return }
     setAskEvening(false)
@@ -195,8 +141,17 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
         )}
         {error && <div style={{ color: '#ef4444', fontSize: 12, marginBottom: 12 }}>{error}</div>}
 
-        <AreaField label="🏠 Home area" zones={zones} value={home} onChange={setHome} city={profile?.city} />
-        <AreaField label="🏢 Office area" zones={zones} value={office} onChange={setOffice} city={profile?.city} />
+        <div ref={pinsRef}>
+          <SpotField icon="🏠" label={isCarOwner ? 'Pickup spot near home' : 'Home'} pickerTitle={isCarOwner ? 'Pickup spot near home' : 'Your home'}
+            city={profile?.city} area={home} onArea={setHome} pin={homePin} onPin={setHomePin} point={homePoint} onPoint={setHomePoint}
+            otherPin={officePin} otherLabel="office" showName={isCarOwner} />
+          <SpotField icon="🏢" label={isCarOwner ? 'Pickup spot near office' : 'Office'} pickerTitle={isCarOwner ? 'Pickup spot near office' : 'Your office'}
+            city={profile?.city} area={office} onArea={setOffice} pin={officePin} onPin={setOfficePin} point={officePoint} onPoint={setOfficePoint}
+            otherPin={homePin} otherLabel="home" showName={isCarOwner} />
+          <div style={{ fontSize: 12, color: '#888', margin: '-4px 0 16px', lineHeight: 1.5 }}>
+            {isCarOwner ? 'These spots are added to every ride we post for you, so riders know where to stand.' : 'Only used to show you the closest rides first. Other users never see your spots.'}
+          </div>
+        </div>
 
         <div style={{ display: 'flex', gap: 12 }}>
           <div style={{ flex: 1 }}>
@@ -248,17 +203,6 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
               What each rider pays you for the trip (paid directly to you). You can change it on any ride later.
             </div>
 
-            <label ref={pinsRef} style={{ ...fieldLabel, margin: '16px 0 4px' }}>📌 Exact pickup points (optional)</label>
-            <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>
-              A landmark riders can find, plus the exact spot on the map. Added to every ride we post for you.
-            </div>
-            <PointField dark label="Near home" placeholder="e.g. Uppal metro station, gate 2" pickerTitle="Exact spot near home"
-              value={homePoint} onText={setHomePoint} areaHint={home?.label} city={profile?.city}
-              pin={homePin} onPin={setHomePin} otherPin={officePin} otherLabel="office point" />
-            <PointField dark label="Near office" placeholder="e.g. GAR tower, main gate" pickerTitle="Exact spot near office"
-              value={officePoint} onText={setOfficePoint} areaHint={office?.label} city={profile?.city}
-              pin={officePin} onPin={setOfficePin} otherPin={homePin} otherLabel="home point" />
-
             <div onClick={() => setAutoPost(a => !a)} style={{ marginTop: 16, display: 'flex', justifyContent: 'space-between', alignItems: 'center', background: '#222', border: '1.5px solid #333', borderRadius: 12, padding: '12px 14px', cursor: 'pointer' }}>
               <div style={{ paddingRight: 12 }}>
                 <div style={{ fontSize: 13, fontWeight: 700, color: '#fff' }}>🔄 Auto-post my rides</div>
@@ -271,21 +215,6 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
               </div>
             </div>
           </>
-        )}
-
-        {!isCarOwner && (
-          <div ref={pinsRef} style={{ marginTop: 18 }}>
-            <label style={{ ...fieldLabel, margin: '0 0 4px' }}>📍 Pin your home & office (optional)</label>
-            <div style={{ fontSize: 11, color: '#666', marginBottom: 8 }}>
-              We show how far each ride's pickup is from you and list the closest first. Your pins are never shown to other users.
-            </div>
-            <PointField dark label="Home" placeholder="e.g. your street or apartment" pickerTitle="Your home"
-              value={homePoint} onText={setHomePoint} areaHint={home?.label} city={profile?.city}
-              pin={homePin} onPin={setHomePin} otherPin={officePin} otherLabel="office" />
-            <PointField dark label="Office" placeholder="e.g. your office building or gate" pickerTitle="Your office"
-              value={officePoint} onText={setOfficePoint} areaHint={office?.label} city={profile?.city}
-              pin={officePin} onPin={setOfficePin} otherPin={homePin} otherLabel="home" />
-          </div>
         )}
 
         {askEvening && (

@@ -14,23 +14,31 @@
 import { useEffect, useRef, useState } from 'react'
 import L from 'leaflet'
 import 'leaflet/dist/leaflet.css'
+import { CITY_CENTER } from '../lib/cities'
 
 const GEOAPIFY_KEY = import.meta.env.VITE_GEOAPIFY_KEY || ''
 
-export const CITY_CENTER = {
-  Hyderabad: [17.385, 78.4867],
-  Bangalore: [12.9716, 77.5946],
-  Bengaluru: [12.9716, 77.5946],
-  Pune: [18.5204, 73.8567],
-  Mumbai: [19.076, 72.8777],
-  'Delhi NCR': [28.6139, 77.209],
-  Chennai: [13.0827, 80.2707],
-}
+// Place search stays inside the person's city, so the right result comes up in fewer searches.
+const CITY_RADIUS_M = 80000
+const cityCenter = (city) => CITY_CENTER[city] || CITY_CENTER.Hyderabad
+// "Delhi NCR" is not a place on the map; Noida and Gurgaon are not in "Delhi" either.
+const withCity = (text, city) => (city && city !== 'Delhi NCR' ? `${text}, ${city}` : text)
 
+// Same search again (reopening the map, tapping Search twice): no second request.
+const searchCache = new Map()
 async function geocode(text, city, near) {
   if (!text) return []
-  if (!GEOAPIFY_KEY) return nominatim(text, city, near)
-  const p = new URLSearchParams({ text: city ? `${text}, ${city}` : text, filter: 'countrycode:in', limit: '5', format: 'json', apiKey: GEOAPIFY_KEY })
+  const key = `${city}|${text.trim().toLowerCase()}`
+  if (searchCache.has(key)) return searchCache.get(key)
+  const r = await lookup(text, city, near)
+  if (r.length) searchCache.set(key, r)
+  return r
+}
+
+async function lookup(text, city, near) {
+  if (!GEOAPIFY_KEY) return nominatim(text, city)
+  const [clat, clng] = cityCenter(city)
+  const p = new URLSearchParams({ text: withCity(text, city), filter: `circle:${clng},${clat},${CITY_RADIUS_M}`, limit: '5', format: 'json', apiKey: GEOAPIFY_KEY })
   if (near) p.set('bias', `proximity:${near[1]},${near[0]}`)
   try {
     const r = await fetch(`https://api.geoapify.com/v1/geocode/search?${p}`)
@@ -47,40 +55,52 @@ const joinShort = (...parts) => {
   for (const p of parts) { const t = (p || '').trim(); if (t && !seen.has(t.toLowerCase())) { seen.add(t.toLowerCase()); out.push(t) } }
   return out.slice(0, 2).join(', ').slice(0, 80)
 }
+// Also returns `places`: the locality names around the pin, most exact first (see areaFromPlaces).
+const NOTHING = { label: '', places: [] }
+// "Road 1, Beerappagadda, Uppal, Hyderabad - 500039, Telangana, India" → the parts before the city.
+function localParts(address, city) {
+  const parts = String(address || '').split(',').map(t => t.trim()), c = (city || '').toLowerCase()
+  const end = c ? parts.findIndex(t => t.toLowerCase().startsWith(c)) : -1
+  return end > 0 ? parts.slice(0, end) : parts.slice(0, 4)
+}
 async function reverseName(lat, lng) {
   try {
     if (GEOAPIFY_KEY) {
       const p = new URLSearchParams({ lat: String(lat), lon: String(lng), format: 'json', apiKey: GEOAPIFY_KEY })
       const r = await fetch(`https://api.geoapify.com/v1/geocode/reverse?${p}`)
-      if (!r.ok) return ''
+      if (!r.ok) return NOTHING
       const x = (await r.json()).results?.[0]
-      if (!x) return ''
+      if (!x) return NOTHING
       const place = x.name || (x.housenumber && x.street ? `${x.housenumber} ${x.street}` : x.street)
-      return joinShort(place, x.suburb || x.district || x.neighbourhood, place ? '' : x.address_line1)
+      return {
+        label: joinShort(place, x.suburb || x.district || x.neighbourhood, place ? '' : x.address_line1),
+        places: [x.neighbourhood, x.quarter, x.suburb, x.village, x.town, x.district, x.name, x.street, ...localParts(x.formatted, x.city)],
+      }
     }
     const wait = 1100 - (Date.now() - lastNominatim)
     if (wait > 0) await new Promise(r => setTimeout(r, wait))
     lastNominatim = Date.now()
     const p = new URLSearchParams({ lat: String(lat), lon: String(lng), format: 'jsonv2', zoom: '18', addressdetails: '1' })
     const r = await fetch(`https://nominatim.openstreetmap.org/reverse?${p}`, { headers: { Accept: 'application/json' } })
-    if (!r.ok) return ''
+    if (!r.ok) return NOTHING
     const x = await r.json(), a = x.address || {}
-    return joinShort(x.name || a.amenity || a.building || a.road, a.neighbourhood || a.suburb || a.quarter || a.city_district)
-  } catch { return '' }
+    return {
+      label: joinShort(x.name || a.amenity || a.building || a.road, a.neighbourhood || a.suburb || a.quarter || a.city_district),
+      places: [a.neighbourhood, a.residential, a.quarter, a.suburb, a.village, a.town, a.city_district, x.name, a.road, ...localParts(x.display_name, a.city)],
+    }
+  } catch { return NOTHING }
 }
 
 // Free fallback search (OpenStreetMap). Rules: max 1 request a second, no search-as-you-type —
 // we only search when the user taps Search.
 let lastNominatim = 0
-async function nominatim(text, city, near) {
+async function nominatim(text, city) {
   const wait = 1100 - (Date.now() - lastNominatim)
   if (wait > 0) await new Promise(r => setTimeout(r, wait))
   lastNominatim = Date.now()
-  const p = new URLSearchParams({ q: city ? `${text}, ${city}` : text, format: 'jsonv2', countrycodes: 'in', limit: '5' })
-  if (near) {   // prefer results around where the map is looking (about ±25 km), but don't exclude others
-    const [lat, lng] = near, d = 0.25
-    p.set('viewbox', `${lng - d},${lat + d},${lng + d},${lat - d}`)
-  }
+  const p = new URLSearchParams({ q: withCity(text, city), format: 'jsonv2', countrycodes: 'in', limit: '5', bounded: '1' })
+  const [lat, lng] = cityCenter(city), d = 0.75   // about ±80 km around the city
+  p.set('viewbox', `${lng - d},${lat + d},${lng + d},${lat - d}`)
   try {
     const r = await fetch(`https://nominatim.openstreetmap.org/search?${p}`, { headers: { Accept: 'application/json' } })
     if (!r.ok) return []
@@ -103,13 +123,15 @@ export default function MapPicker({ title = 'Set the exact spot', initial, areaH
   // Confirm: also look up a readable name for the spot (at most 4 s — never block the pin on it).
   async function confirm() {
     if (!center || confirming) return
+    // Still looking at the whole city: nobody has chosen a spot yet.
+    if (map.current && map.current.getZoom() < 14) { setNote('Search your place or zoom in until you see your street, then confirm.'); return }
     setConfirming(true)
-    const label = await Promise.race([reverseName(center.lat, center.lng), new Promise(r => setTimeout(() => r(''), 4000))])
-    onConfirm({ ...center, label })
+    const found = await Promise.race([reverseName(center.lat, center.lng), new Promise(r => setTimeout(() => r(NOTHING), 4000))])
+    onConfirm({ ...center, ...found })
   }
 
   useEffect(() => {
-    const start = initial?.lat != null ? [initial.lat, initial.lng] : (CITY_CENTER[city] || CITY_CENTER.Hyderabad)
+    const start = initial?.lat != null ? [initial.lat, initial.lng] : cityCenter(city)
     const m = L.map(box.current, { zoomControl: false, attributionControl: true, zoomAnimation: false /* closing mid-animation crashes Leaflet */ }).setView(start, initial?.lat != null ? 17 : 12)
     L.control.zoom({ position: 'topright' }).addTo(m)
     if (GEOAPIFY_KEY) {
@@ -131,7 +153,9 @@ export default function MapPicker({ title = 'Set the exact spot', initial, areaH
 
     // No pin yet: jump to the area the ride starts/ends in, when we can look it up.
     if (initial?.lat == null && areaHint) {
-      geocode(areaHint, city).then(r => { if (r[0] && map.current === m) m.setView([r[0].lat, r[0].lng], 15, { animate: false }) })
+      const from = m.getCenter()
+      // The answer can come late: if the person already moved the map, leave it where they put it.
+      geocode(areaHint, city).then(r => { if (r[0] && map.current === m && m.getCenter().equals(from)) m.setView([r[0].lat, r[0].lng], 15, { animate: false }) })
     }
 
     const prev = document.body.style.overflow

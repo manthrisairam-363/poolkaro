@@ -1,5 +1,5 @@
 import { useState, useRef, useEffect } from 'react'
-import { enablePush, getPushState } from '../lib/pushNotifications'
+import { enablePush, watchPushState } from '../lib/pushNotifications'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
@@ -24,7 +24,7 @@ export default function Profile() {
   const { user, profile, signOut, fetchProfile } = useAuth()
   const [pushState, setPushState] = useState('off')
   const [justRefreshed, setJustRefreshed] = useState(false)
-  useEffect(() => { getPushState().then(setPushState) }, [])
+  useEffect(() => watchPushState(setPushState), [])
   async function enableNotifs() {
     const s = await enablePush(user.id)
     setPushState(s)

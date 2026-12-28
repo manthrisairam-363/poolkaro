@@ -640,3 +640,32 @@ export function resolveArea(city, text, { exactOnly = false } = {}) {
   }
   return null
 }
+
+// Middle of each city: where the map opens, and what place search is limited to.
+export const CITY_CENTER = {
+  Hyderabad: [17.385, 78.4867],
+  Bangalore: [12.9716, 77.5946],
+  Bengaluru: [12.9716, 77.5946],
+  Pune: [18.5204, 73.8567],
+  Mumbai: [19.076, 72.8777],
+  'Delhi NCR': [28.6139, 77.209],
+  Chennai: [13.0827, 80.2707],
+}
+
+// The locality names the map gives for a pin, most exact first → our area { name, zone }, or null.
+// Unlike resolveArea it matches whole words only ("Kotireddy Nagar" is not Koti) and never
+// returns an area of another city.
+const words = (s) => ` ${String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()} `
+export function areaFromPlaces(city, places) {
+  const key = cityKeyFor(city)
+  const terms = (CITIES[key]?.areas || [])
+    .flatMap(a => [a.name, ...(a.aliases || [])].map(t => ({ t, w: words(t), name: a.name, zone: a.zone })))
+    .sort((x, y) => y.t.length - x.t.length)
+  for (const p of places || []) {
+    const n = norm(p), w = words(p)
+    if (!n) continue
+    const hit = terms.find(x => norm(x.t) === n) || terms.find(x => x.t.length >= 4 && w.includes(x.w))
+    if (hit) return { name: hit.name, zone: hit.zone }
+  }
+  return null
+}

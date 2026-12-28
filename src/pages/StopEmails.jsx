@@ -13,7 +13,7 @@ export default function StopEmails() {
   const text = {
     working: 'One moment…',
     done: "Done. We won't email you about rides on your route any more. You'll still see them in the app.",
-    bad: 'This link is not valid. If you keep getting these emails, reply to one of them and we will stop them.',
+    bad: 'This link is not valid. If you keep getting these emails, write to support@carpoolkaro.com and we will stop them.',
     error: "We couldn't update this right now. Please try the link again in a minute.",
   }[state]
   return (
