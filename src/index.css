@@ -59,6 +59,17 @@ input, select, textarea {
   outline: none;
 }
 
+/* iPhone draws date and time boxes in its own size, ignoring width: 100%. Two side by side then
+   overlap or push the page sideways. This makes them follow our size like every other box. */
+input[type='date'], input[type='time'] {
+  -webkit-appearance: none;
+  appearance: none;
+  min-width: 0;
+  max-width: 100%;
+  min-height: 46px;
+}
+input::-webkit-date-and-time-value { text-align: left; margin: 0; }
+
 a {
   text-decoration: none;
   color: inherit;
