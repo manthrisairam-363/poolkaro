@@ -24,7 +24,7 @@ export const outsideCity = (pin, city) => {
 const toArea = (a) => ({ custom: false, label: a.name, area: slug(a.name), zone: a.zone })
 
 const input = { width: '100%', padding: '12px 14px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }
-const link = { background: 'none', border: 'none', padding: '6px 0', color: '#60a5fa', fontSize: 12.5, fontWeight: 700, cursor: 'pointer' }
+const link = { background: 'none', border: 'none', padding: '6px 0', color: '#60a5fa', fontSize: 12.5, fontWeight: 700, cursor: 'pointer', textAlign: 'left' }
 
 export function AreaField({ label, value, onChange, city }) {
   const zones = getZones(cityKeyFor(city))
