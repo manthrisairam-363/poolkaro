@@ -96,10 +96,32 @@ async function ensureSubscribed(reg, userId, force = false) {
   return await subscribeFresh(reg, userId)
 }
 
+// Tells open screens the real result once the app has finished connecting alerts, so the
+// "Turn on ride alerts" banner is not decided too early.
+const announce = (state) => { try { window.dispatchEvent(new CustomEvent('ck-push-state', { detail: state })) } catch (_) {} return state }
+
+// Calls set(state) when the state is known for sure, and again whenever it changes. Returns an unsubscribe function.
+export function watchPushState(set) {
+  let done = false
+  const on = (e) => { done = true; set(e.detail) }
+  window.addEventListener('ck-push-state', on)
+  let t
+  getPushState().then(s => {
+    if (done) return
+    // Allowed, but this device is not connected yet: the app connects it by itself a few seconds after opening.
+    if (s === 'off' && Notification.permission === 'granted') { t = setTimeout(() => { if (!done) getPushState().then(set) }, 9000); return }
+    set(s)
+  })
+  return () => { done = true; clearTimeout(t); window.removeEventListener('ck-push-state', on) }
+}
+
 // interactive=true → triggered by a user tap, so always prompt on 'default'
 // (required on iOS). force=true → re-create the subscription from scratch.
 // Returns 'on' | 'off' | 'blocked' | 'unsupported'.
-export async function registerPushNotifications(userId, { interactive = false, force = false } = {}) {
+export async function registerPushNotifications(userId, opts) {
+  return announce(await register(userId, opts))
+}
+async function register(userId, { interactive = false, force = false } = {}) {
   if (!supported()) return 'unsupported'
   try {
     const reg = await navigator.serviceWorker.register('/sw.js')
