@@ -5,13 +5,14 @@ import { useAuth } from '../lib/AuthContext'
 // Asks people who have a commute but no exact spots on the map to add them.
 //  - Car owners: every time the app is opened, until both spots are set ("Later" closes it).
 //    Their pins go on every ride they post, so every rider benefits.
+//  - "Both" counts as an owner only while auto-post is on. Many of them only book rides, and got the owner wording.
 //  - Riders: once. It only improves their own list, and a forced step would lose new riders.
 // Never on top of the first-time tour, another popup, or a tap on the evening ride message.
 export default function PinPrompt({ commute, blocked }) {
   const { user, profile } = useAuth()
   const navigate = useNavigate()
   const [show, setShow] = useState(false)
-  const owner = profile?.role === 'driver' || profile?.role === 'both'
+  const owner = profile?.role === 'driver' || (profile?.role === 'both' && commute?.auto_post === true)
 
   useEffect(() => {
     if (blocked || !user?.id || !profile || !commute) return
