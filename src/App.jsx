@@ -230,16 +230,26 @@ function AppRoutes() {
   useAppUpdate()
   const location = useLocation()
 
-  // Track last seen + what device/mode they're on (for admin install guidance)
+  // Track last seen + what device/mode they're on (for admin install guidance).
+  // Also when the app comes back from the background: phones keep it running for days, and those
+  // visits were not counted, so "Opened" in Daily Ride Message and "last opened" were too low.
   useEffect(() => {
     if (!user?.id) return
-    const { platform, isPWA } = detectPlatform()
-    supabase.from('profiles').update({
-      last_seen_at: new Date().toISOString(),
-      platform,
-      is_pwa: isPWA,
-      platform_updated_at: new Date().toISOString(),
-    }).eq('id', user.id).then(() => {})
+    let last = 0
+    const seen = () => {
+      if (document.visibilityState !== 'visible' || Date.now() - last < 5 * 60000) return
+      last = Date.now()
+      const { platform, isPWA } = detectPlatform()
+      supabase.from('profiles').update({
+        last_seen_at: new Date().toISOString(),
+        platform,
+        is_pwa: isPWA,
+        platform_updated_at: new Date().toISOString(),
+      }).eq('id', user.id).then(() => {})
+    }
+    seen()
+    document.addEventListener('visibilitychange', seen)
+    return () => document.removeEventListener('visibilitychange', seen)
   }, [user?.id])
 
   // Public pages that must work WITHOUT login. Play needs a reachable
