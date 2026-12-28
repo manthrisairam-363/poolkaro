@@ -153,17 +153,17 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 12 }}>
-          <div style={{ flex: 1 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 12 }}>
+          <div>
             <label style={fieldLabel}>🌅 Leave home</label>
             <input type="time" value={morning} onChange={e => setMorning(e.target.value)}
-              style={{ width: '100%', padding: '11px 12px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+              style={{ width: '100%', padding: '11px 12px', background: '#222', border: '1.5px solid #333', borderRadius: 10, color: '#fff', colorScheme: 'dark', fontSize: 14, boxSizing: 'border-box' }} />
             <div style={{ fontSize: 12, color: '#aaa', marginTop: 5 }}>{morning ? formatTime(morning) : ''}</div>
           </div>
-          <div style={{ flex: 1 }}>
+          <div>
             <label style={fieldLabel}>🌆 Leave office</label>
             <input type="time" value={evening} onChange={e => setEvening(e.target.value)}
-              style={{ width: '100%', padding: '11px 12px', background: '#222', border: `1.5px solid ${eveningLooksAM(morning, evening) ? '#f87171' : '#333'}`, borderRadius: 10, color: '#fff', fontSize: 14, boxSizing: 'border-box' }} />
+              style={{ width: '100%', padding: '11px 12px', background: '#222', border: `1.5px solid ${eveningLooksAM(morning, evening) ? '#f87171' : '#333'}`, borderRadius: 10, color: '#fff', colorScheme: 'dark', fontSize: 14, boxSizing: 'border-box' }} />
             {/* Phones set to 24-hour time show no AM/PM in the picker, so say it in words. */}
             <div style={{ fontSize: 12, color: eveningLooksAM(morning, evening) ? '#f87171' : '#aaa', marginTop: 5 }}>{evening ? formatTime(evening) : ''}{eveningLooksAM(morning, evening) ? ' in the morning?' : ''}</div>
           </div>
