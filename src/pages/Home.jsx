@@ -5,6 +5,7 @@ import DriverProfileModal from '../components/DriverProfileModal'
 import GuidedTour from '../components/GuidedTour'
 import HomePopup, { nextPopup } from '../components/HomePopup'
 import PinPrompt from '../components/PinPrompt'
+import { openBookings, whoIsAffected } from '../lib/openBookings'
 import { useNavigate } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
 import { useAuth } from '../lib/AuthContext'
@@ -403,11 +404,24 @@ export default function Home() {
 
   async function togglePause(ride) {
     // Reversible on/off. Off = hidden from riders & not bookable; On = live again.
-    if (!ride.paused && ride.seats_available < ride.seats_total) {
-      if (!confirm('Someone has already booked this ride. Turn it off anyway? They will be refunded.')) return
-      const { data, error } = await supabase.rpc('cancel_ride_by_driver', { p_ride_id: ride.id, p_driver_id: user.id })
-      if (error || !data?.success) { alert('Could not update this ride. Please try again.'); return }
-      fetchRides({ silent: true }); return
+    if (!ride.paused) {
+      const open = await openBookings(ride.id)
+      if (!open) { alert('Could not check who booked this ride. Please check your internet and try again.'); return }
+      if (open.confirmed.length) {
+        // With a confirmed rider this is a real cancellation: it cannot be switched on again.
+        if (!confirm(`Cancel this ride?\n\n${whoIsAffected(open)}\n\nEveryone is told. You cannot turn this ride on again.`)) return
+        const { data, error } = await supabase.rpc('cancel_ride_by_driver', { p_ride_id: ride.id, p_driver_id: user.id })
+        if (error || !data?.success) { alert('Could not update this ride. Please try again.'); return }
+        fetchRides({ silent: true }); return
+      }
+      if (open.waiting.length) {
+        if (!confirm(`Turn this ride off?\n\n${whoIsAffected(open)}\n\nThey are told. You can turn the ride on again later.`)) return
+        for (const b of open.waiting) {
+          const { data, error } = await supabase.rpc('decline_booking', { p_booking_id: b.id, p_driver_id: user.id })
+          // "No longer pending" = the rider withdrew meanwhile, which is fine.
+          if (error || (!data?.success && !/no longer pending/i.test(data?.error || ''))) { alert('Could not answer the waiting request, so the ride is still on. Please try again.'); fetchRides({ silent: true }); return }
+        }
+      }
     }
     const { error } = await supabase.from('rides').update({ paused: !ride.paused }).eq('id', ride.id).eq('driver_id', user.id)
     if (error) { alert('Could not update this ride. Please try again.'); return }
@@ -1042,7 +1056,7 @@ function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause, onChan
         setConfirmedPax((data || []).filter(b => b.status === 'confirmed'))
       })
     return () => { alive = false }
-  }, [ride.id, ride.status])
+  }, [ride.id, ride.status, ride.paused, ride.seats_available])
 
   async function approveReq(r) {
     setBusyReq(r.id)

@@ -80,6 +80,13 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
     if (sameSpot(homePin, officePin)) { setError(SAME_SPOT_MSG.replace('pickup and drop', 'home and office')); return }
     if (!eveningAnswer && eveningLooksAM(morning, evening)) { setAskEvening(true); return }
     setAskEvening(false)
+    // Switching auto-post off removes the coming auto-posted rides. Say so if someone is waiting on one.
+    if (isCarOwner && !autoPost && mode !== 'onboarding') {
+      const todayIST = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10)
+      const { data: waiting } = await supabase.from('bookings').select('id, profiles(full_name), rides!inner(driver_id, auto_generated, ride_date, status)')
+        .eq('status', 'pending').eq('rides.driver_id', user.id).eq('rides.auto_generated', true).eq('rides.status', 'active').gte('rides.ride_date', todayIST)
+      if (waiting?.length && !confirm(`Turn auto-post off?\n\n${waiting.length} ${waiting.length === 1 ? 'request is' : 'requests are'} waiting for your answer: ${waiting.map(b => b.profiles?.full_name || 'A rider').join(', ')}.\n\nThey are declined and told, and your coming auto-posted rides are removed. Rides with a confirmed rider stay.`)) return
+    }
     setSaving(true)
     const row = {
       user_id: user.id,
@@ -232,7 +239,7 @@ export default function CommuteSetup({ mode = 'existing', onDone }) {
         <button onClick={() => save()} disabled={saving} style={{
           width: '100%', padding: 14, marginTop: 20, background: '#facc15', color: '#111',
           border: 'none', borderRadius: 10, fontSize: 15, fontWeight: 700, cursor: 'pointer',
-        }}>{saving ? 'Saving…' : (isCarOwner ? '🚗 Start auto-posting my rides' : '✅ Save my commute')}</button>
+        }}>{saving ? 'Saving…' : (isCarOwner && autoPost ? '🚗 Start auto-posting my rides' : '✅ Save my commute')}</button>
 
         {mode === 'edit' ? (
           <button onClick={skip} style={{

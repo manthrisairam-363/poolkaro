@@ -2,6 +2,7 @@ import { useState, useEffect, useRef } from 'react'
 import { formatTime, formatDate } from '../lib/utils'
 import { useNavigate, useLocation } from 'react-router-dom'
 import { supabase } from '../lib/supabase'
+import { openBookings, whoIsAffected } from '../lib/openBookings'
 import { useAuth } from '../lib/AuthContext'
 import { hasRated, getBookingRatings, submitRating as submitRatingLib } from '../lib/ratings'
 import BottomNav from '../components/BottomNav'
@@ -723,7 +724,10 @@ export default function MyRides() {
   }
 
   async function cancelRide(rideId) {
-    if (!confirm('Cancel this ride?\n\nRiders will get ₹2 refund. You will not be refunded.')) return
+    const open = await openBookings(rideId)
+    if (!open) { alert('Could not check who booked this ride. Please check your internet and try again.'); return }
+    const who = whoIsAffected(open)
+    if (!confirm(`Cancel this ride?\n\n${who ? who + '\n\nEveryone is told.' : 'Nobody has booked it yet.'}${open.confirmed.length ? ' Your own fee is not refunded.' : ''}`)) return
     try {
       // One server-side call: cancels the ride + all confirmed bookings,
       // refunds each rider, and notifies them. Driver is verified by auth.uid().
@@ -740,7 +744,7 @@ export default function MyRides() {
     const { data: recurringRides } = await supabase.from('rides').select('id').eq('driver_id', user.id).eq('is_recurring', true).eq('from_location', ride.from_location).eq('to_location', ride.to_location).eq('ride_time', ride.ride_time).gte('ride_date', ride.ride_date).eq('status', 'active')
     if (recurringRides?.length > 0) {
       for (const r of recurringRides) {
-        const { count } = await supabase.from('bookings').select('*', { count: 'exact', head: true }).eq('ride_id', r.id).eq('status', 'confirmed')
+        const { count } = await supabase.from('bookings').select('*', { count: 'exact', head: true }).eq('ride_id', r.id).in('status', ['pending', 'confirmed'])
         if (count === 0) await supabase.from('rides').update({ status: 'cancelled' }).eq('id', r.id)
       }
     }
