@@ -158,7 +158,7 @@ export default function Chat() {
 
     // 3. Fetch other user profile
     const { data: other } = await supabase
-      .from('profiles')
+      .from('profiles_view')
       .select('full_name, avatar_url, phone')
       .eq('id', otherId)
       .single()

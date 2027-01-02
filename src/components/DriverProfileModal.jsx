@@ -15,7 +15,7 @@ export default function DriverProfileModal({ driverId, onClose }) {
   async function fetchDriver() {
     setLoading(true)
     const { data } = await supabase
-      .from('profiles')
+      .from('profiles_view')
       .select('*')
       .eq('id', driverId)
       .maybeSingle()
@@ -34,7 +34,7 @@ export default function DriverProfileModal({ driverId, onClose }) {
   if (!driverId) return null
 
   const initials = driver?.full_name?.split(' ').map(w => w[0]).join('').slice(0, 2).toUpperCase() || '?'
-  const company = getCompanyFromEmail(driver?.work_email_verified ? driver?.work_email : driver?.email)
+  const company = getCompanyFromEmail(driver?.badge_email)
 
   return (
     <div style={{

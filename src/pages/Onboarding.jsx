@@ -125,11 +125,18 @@ export default function Onboarding() {
       referred_by: referrerId ? referralCode : null,
     }
 
-    const { error } = await supabase.from('profiles').upsert(profileData)
+    // Update the row the sign-up trigger made; insert it if that trigger did not. (A plain "upsert" needs to read
+    // the private columns, which phones are not allowed to do.)
+    const saveProfile = async () => {
+      const { data: upd, error: e1 } = await supabase.from('profiles').update(profileData).eq('id', profileData.id).select('id')
+      if (e1 || upd?.length) return { error: e1 }
+      return supabase.from('profiles').insert(profileData)
+    }
+    const { error } = await saveProfile()
     if (error) {
       // Retry after longer delay
       await new Promise(r => setTimeout(r, 2000))
-      const { error: error2 } = await supabase.from('profiles').upsert(profileData)
+      const { error: error2 } = await saveProfile()
       if (error2) {
         console.error('Profile creation error:', error2)
         setError('Something went wrong. Please try again or contact support@carpoolkaro.com')
@@ -178,13 +185,9 @@ export default function Onboarding() {
       if (!/^[6-9]/.test(digits)) { setError('Enter a valid Indian mobile number'); return }
 
       // Check for duplicate phone number
-      const { data: existing } = await supabase
-        .from('profiles')
-        .select('id')
-        .eq('phone', digits)
-        .neq('id', user.id)
-        .maybeSingle()
-      if (existing) {
+      // Phone numbers are private, so the server answers yes/no instead of showing the row.
+      const { data: taken } = await supabase.rpc('ck_phone_taken', { p_phone: digits })
+      if (taken === true) {
         setError('⚠️ This number is already registered. Please use a different number or contact support@carpoolkaro.com')
         return
       }

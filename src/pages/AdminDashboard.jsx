@@ -166,8 +166,8 @@ export default function AdminDashboard() {
     setLoading(true)
     try {
       const [usersRes, ridesRes, bookingsRes, ovRes] = await Promise.all([
-        supabase.from('profiles').select('*').order('created_at', { ascending: false }),
-        supabase.from('rides').select('*, profiles(full_name, phone, vehicle_model, vehicle_number)').order('created_at', { ascending: false }).limit(1000),
+        supabase.from('profiles_view').select('*').order('created_at', { ascending: false }),
+        supabase.from('rides').select('*, profiles:profiles_view(full_name, phone, vehicle_model, vehicle_number)').order('created_at', { ascending: false }).limit(1000),
         supabase.from('bookings').select('*, profiles(full_name)').order('created_at', { ascending: false }).limit(1000),
         // Money and headline totals are added up IN the database (19_admin_revenue.sql). The old code
         // downloaded every wallet_transactions row, which the API cuts off at 1,000 — and it could never
@@ -272,7 +272,7 @@ export default function AdminDashboard() {
         // Get profile info for each feedback user
         const userIds = [...new Set(fbData.map(f => f.user_id))]
         const { data: fbProfiles } = await supabase
-          .from('profiles')
+          .from('profiles_view')
           .select('id, full_name, email, avatar_url')
           .in('id', userIds)
         const profileMap = {}
@@ -408,7 +408,7 @@ export default function AdminDashboard() {
 
   async function exportBookingsCSV() {
     const { data } = await supabase.from('bookings')
-      .select('*, rides(from_location,to_location,ride_date,fare), profiles(full_name,phone,email)')
+      .select('*, rides(from_location,to_location,ride_date,fare), profiles:profiles_view(full_name,phone,email)')
       .order('created_at', { ascending: false })
     const rows = [['Rider Name','Rider Phone','From','To','Date','Fare','Seats','Status','Booked On']]
     ;(data || []).forEach(b => rows.push([
@@ -1456,7 +1456,7 @@ function RideDetailPanel({ ride, supabase, onClose }) {
   useEffect(() => {
     if (!ride?.id) return
     supabase.from('bookings')
-      .select('*, profiles:rider_id(full_name, phone, email)')
+      .select('*, profiles:profiles_view!rider_id(full_name, phone, email)')
       .eq('ride_id', ride.id)
       .order('created_at', { ascending: false })
       .then(({ data }) => setBookings(data || []))
@@ -1668,7 +1668,7 @@ function RechargesTab({ supabase }) {
     let names = {}
     if (ids.length) {
       const { data: profs } = await supabase
-        .from('profiles').select('id, full_name, phone').in('id', ids)
+        .from('profiles_view').select('id, full_name, phone').in('id', ids)
       ;(profs || []).forEach(p => { names[p.id] = p })
     }
     setRows((txns || []).map(t => ({
@@ -2020,7 +2020,7 @@ function ReferralsTab({ supabase, users }) {
   async function load() {
     const [t,p] = await Promise.all([
       supabase.from('wallet_transactions').select('user_id,amount,description,created_at').ilike('description','%referral%').order('created_at',{ascending:false}).limit(50),
-      supabase.from('profiles').select('id,full_name,referral_code,referral_count,email').order('referral_count',{ascending:false}),
+      supabase.from('profiles_view').select('id,full_name,referral_code,referral_count,email').order('referral_count',{ascending:false}),
     ])
     setTxns(t.data||[])
     setProfiles(p.data||[])
@@ -2209,7 +2209,7 @@ function SubscriptionsTab({ supabase, users }) {
   async function load() {
     setLoading(true)
     const [profRes, ovRes] = await Promise.all([
-      supabase.from('profiles')
+      supabase.from('profiles_view')
         .select('id,full_name,email,phone,subscription_expires_at,created_at')
         .not('subscription_expires_at', 'is', null)
         .order('subscription_expires_at', { ascending: false }),
@@ -2363,7 +2363,7 @@ function LiveRidesTab({ supabase }) {
   async function load() {
     setLoading(true)
     const { data } = await supabase.from('rides')
-      .select('*, profiles(full_name,phone,avg_rating,vehicle_model,vehicle_number)')
+      .select('*, profiles:profiles_view(full_name,phone,avg_rating,vehicle_model,vehicle_number)')
       .in('status', ['active','full'])
       .order('ride_date').order('ride_time')
     setRides(data || [])
@@ -2458,7 +2458,7 @@ function PayoutsTab({ supabase }) {
   async function load() {
     const [completedRides, profiles] = await Promise.all([
       supabase.from('bookings').select('rider_id,seats_booked,ride_fare,driver_confirmed,rides(driver_id,fare,from_location,to_location,ride_date)').eq('status','completed').limit(1000),
-      supabase.from('profiles').select('id,full_name,phone,upi_id,total_rides_given,avg_rating'),
+      supabase.from('profiles_view').select('id,full_name,phone,upi_id,total_rides_given,avg_rating'),
     ])
     const profileMap = {}
     ;(profiles.data||[]).forEach(p => { profileMap[p.id] = p })
@@ -2632,7 +2632,7 @@ function UnpaidFaresTab({ supabase }) {
     // almost every past ride was missing. ride_fare is already the total for all seats: it was multiplied again.
     const { data, error: e } = await supabase
       .from('bookings')
-      .select('id, rider_id, ride_fare, seats_booked, payment_status, driver_confirmed, payment_disputed_at, payment_claimed_at, created_at, rides!inner(from_location,to_location,ride_date,ride_time,driver_id,profiles(full_name,phone)), profiles(full_name,phone)')
+      .select('id, rider_id, ride_fare, seats_booked, payment_status, driver_confirmed, payment_disputed_at, payment_claimed_at, created_at, rides!inner(from_location,to_location,ride_date,ride_time,driver_id,profiles:profiles_view(full_name,phone)), profiles:profiles_view(full_name,phone)')
       .in('status', ['confirmed', 'completed'])
       .gte('rides.ride_date', new Date(Date.now() - 180 * 86400000).toISOString().slice(0, 10))
       .lte('rides.ride_date', today)
@@ -2686,7 +2686,7 @@ function PendingBookingsTab({ supabase }) {
   async function load() {
     const { data, error } = await supabase
       .from('bookings')
-      .select('id, created_at, seats_booked, rider_id, profiles(full_name, phone), rides!inner(id, from_location, to_location, ride_date, ride_time, driver_id, profiles(full_name, phone))')
+      .select('id, created_at, seats_booked, rider_id, profiles:profiles_view(full_name, phone), rides!inner(id, from_location, to_location, ride_date, ride_time, driver_id, profiles:profiles_view(full_name, phone))')
       .eq('status', 'pending')
       .order('created_at', { ascending: true })
     if (error) console.error('pending load:', error.message)

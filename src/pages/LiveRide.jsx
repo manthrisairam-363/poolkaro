@@ -60,7 +60,7 @@ export default function LiveRide() {
     otherUserIdRef.current = otherId
 
     const { data: op } = await supabase
-      .from('profiles').select('*').eq('id', otherId).maybeSingle()
+      .from('profiles_view').select('*').eq('id', otherId).maybeSingle()
     setOtherProfile(op)
 
     // Check if already rated

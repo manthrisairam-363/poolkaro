@@ -29,7 +29,7 @@ export default function BookRide() {
   async function fetchRide() {
     const { data } = await supabase
       .from('rides')
-      .select('*, profiles(id, full_name, phone, pay_by_phone, vehicle_model, vehicle_number, upi_id, avg_rating, total_ratings, email, work_email, work_email_verified, is_verified)')
+      .select('*, profiles:profiles_view(id, full_name, phone, pay_by_phone, vehicle_model, vehicle_number, upi_id, avg_rating, total_ratings, badge_email, is_verified)')
       .eq('id', id).maybeSingle()
     if (!data) { navigate('/'); return }
     setRide(data)
@@ -242,7 +242,7 @@ export default function BookRide() {
   // ── CONFIRM SCREEN ──
   const isToOffice = ride.ride_type === 'to_office'
   const initials = owner?.full_name?.split(' ').map(w=>w[0]).join('').slice(0,2).toUpperCase() || '?'
-  const emailForBadge = (owner?.work_email_verified && owner?.work_email) ? owner.work_email : owner?.email
+  const emailForBadge = owner?.badge_email
   const company = getCompanyFromEmail(emailForBadge)
 
   return (

@@ -322,13 +322,13 @@ export default function Home() {
 
     const q = (cols) => supabase
       .from('ride_requests')
-      .select(`*, profiles(${cols})`)
+      .select(`*, profiles:profiles_view(${cols})`)
       .eq('status', 'active')
       .gte('ride_date', today)
       .order('created_at', { ascending: false })
     // A request has no city of its own, so the requester's city is read with it.
-    let { data, error } = await q('full_name, is_verified, work_email, work_email_verified, email, city')
-    if (error) ({ data } = await q('full_name, is_verified, work_email, work_email_verified, email'))   // never lose the list over one column
+    let { data, error } = await q('full_name, is_verified, badge_email, city')
+    if (error) ({ data } = await q('full_name, is_verified, badge_email'))   // never lose the list over one column
 
     // Only requests from my own city (mine always), and not ones whose time passed over an hour ago.
     const myCity = profile?.city || 'Hyderabad'
@@ -370,7 +370,7 @@ export default function Home() {
 
     const { data, error } = await supabase
       .from('rides')
-      .select('*, profiles(full_name, vehicle_model, vehicle_number, avg_rating, is_verified, email, work_email, work_email_verified, avatar_url)')
+      .select('*, profiles:profiles_view(full_name, vehicle_model, vehicle_number, avg_rating, is_verified, badge_email, avatar_url)')
       // Full rides are fetched too; visibleToMe() decides who sees them.
       .in('status', ['active', 'full'])
       .gte('ride_date', today)
@@ -722,7 +722,7 @@ export default function Home() {
             </button>
             {sortedRequests.map(req => {
               const initials = req.profiles?.full_name?.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase() || '?'
-              const co = getCompanyFromEmail(req.profiles?.work_email_verified ? req.profiles?.work_email : req.profiles?.email)
+              const co = getCompanyFromEmail(req.profiles?.badge_email)
               return (
                 <div key={req.id} style={{ background: '#fff', borderRadius: 14, padding: 14, marginBottom: 8, boxShadow: '0 1px 6px rgba(0,0,0,0.06)', border: req.rider_id === user?.id ? '2px solid #facc15' : '1px solid #f0f0f0' }}>
                   <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 8 }}>
@@ -830,7 +830,7 @@ export default function Home() {
 
             {/* Driver info */}
             {(() => {
-              const emailForBadge = sheetRide.profiles?.work_email_verified ? sheetRide.profiles?.work_email : sheetRide.profiles?.email
+              const emailForBadge = sheetRide.profiles?.badge_email
               const co = getCompanyFromEmail(emailForBadge)
               const initials = sheetRide.profiles?.full_name?.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase() || '?'
               return (
@@ -950,7 +950,7 @@ export default function Home() {
 
 // ── COMPACT RIDE CARD (other rides) ──
 function CompactRideCard({ ride, dist, onTap, getCompanyFromEmail, myStatus, myBookingId, onMessage, onWithdraw, onPay }) {
-  const emailForBadge = ride.profiles?.work_email_verified ? ride.profiles?.work_email : ride.profiles?.email
+  const emailForBadge = ride.profiles?.badge_email
   const co = getCompanyFromEmail(emailForBadge)
   const initials = ride.profiles?.full_name?.split(' ').map(w => w[0]).join('').slice(0,2).toUpperCase() || '?'
   const seatsLeft = ride.seats_available || 0
@@ -1047,7 +1047,7 @@ function MyRideCard({ ride, navigate, getCompanyFromEmail, onTogglePause, onChan
     let alive = true
     if (!['active', 'full'].includes(ride.status)) { setPendingReqs([]); setConfirmedPax([]); return }
     supabase.from('bookings')
-      .select('id, rider_id, seats_booked, guest_names, status, profiles(full_name, phone)')
+      .select('id, rider_id, seats_booked, guest_names, status, profiles:profiles_view(full_name, phone)')
       .eq('ride_id', ride.id).in('status', ['pending', 'confirmed'])
       .order('created_at', { ascending: true })
       .then(({ data }) => {

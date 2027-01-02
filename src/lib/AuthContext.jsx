@@ -31,7 +31,7 @@ export function AuthProvider({ children }) {
 
   async function fetchProfile(userId) {
     const { data, error } = await supabase
-      .from('profiles')
+      .from('profiles_view')   // phone, email and UPI are only readable through this view
       .select('*')
       .eq('id', userId)
       .single()

@@ -213,7 +213,7 @@ function DriverRideCard({ ride, onCancel, onEdit, onCancelAll, unreadCounts = {}
   useEffect(() => {
     if (!['active', 'full'].includes(ride.status)) { setPendingReqs([]); return }
     supabase.from('bookings')
-      .select('id, rider_id, seats_booked, guest_names, created_at, profiles(full_name, phone)')
+      .select('id, rider_id, seats_booked, guest_names, created_at, profiles:profiles_view(full_name, phone)')
       .eq('ride_id', ride.id).eq('status', 'pending')
       .order('created_at', { ascending: true })
       .then(({ data }) => setPendingReqs(data || []))
@@ -337,7 +337,7 @@ ${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}${p
   // "did everyone pay me?" data — name, amount, paid/not, per rider.
   useEffect(() => {
     supabase.from('bookings')
-      .select('id, rider_id, ride_fare, seats_booked, payment_status, driver_confirmed, payment_ref, payment_claimed_at, payment_disputed_at, profiles(full_name, phone)')
+      .select('id, rider_id, ride_fare, seats_booked, payment_status, driver_confirmed, payment_ref, payment_claimed_at, payment_disputed_at, profiles:profiles_view(full_name, phone)')
       .eq('ride_id', ride.id).in('status', ['confirmed', 'completed'])
       .then(({ data }) => {
         if (!data) return
@@ -369,7 +369,7 @@ ${ride.route_description ? `🛣️ Route: ${ride.route_description}\n` : ''}${p
     if (expanded) { setExpanded(false); return }
     setExpanded(true)
     setLoadingPax(true)
-    const { data } = await supabase.from('bookings').select('*, profiles(full_name, phone, upi_id)').eq('ride_id', ride.id).in('status', ['confirmed', 'completed'])
+    const { data } = await supabase.from('bookings').select('*, profiles:profiles_view(full_name, phone, upi_id)').eq('ride_id', ride.id).in('status', ['confirmed', 'completed'])
     const grouped = {}
     ;(data || []).forEach(b => {
       if (grouped[b.rider_id]) { grouped[b.rider_id].seats_booked += b.seats_booked; grouped[b.rider_id].ride_fare += b.ride_fare; grouped[b.rider_id].driver_receives += b.driver_receives }
@@ -694,7 +694,7 @@ export default function MyRides() {
     try {
       const [ridesRes, bookingsRes] = await Promise.all([
         supabase.from('rides').select('*').eq('driver_id', user.id).order('ride_date', { ascending: false }),
-        supabase.from('bookings').select('*, rides(*, profiles(full_name, phone, upi_id, pay_by_phone))').eq('rider_id', user.id).order('created_at', { ascending: true }),
+        supabase.from('bookings').select('*, rides(*, profiles:profiles_view(full_name, phone, upi_id, pay_by_phone))').eq('rider_id', user.id).order('created_at', { ascending: true }),
       ])
       if (!ridesRes.error) {
         setRides(ridesRes.data || [])
